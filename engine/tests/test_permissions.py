@@ -145,12 +145,33 @@ def test_a_revoked_capability_blocks_the_skill(consent_store):
     assert result.detail == f"capability:{Capability.POWER.value}"
 
 
-def test_an_unasked_consent_store_allows_everything(consent_store):
+def test_an_unasked_consent_store_allows_everything(consent_store, monkeypatch):
     """Running `python -m jarvis` by hand must not be silently crippled."""
+    monkeypatch.delenv("JARVIS_REQUIRE_SESSION", raising=False)
     consent_store.path.unlink(missing_ok=True)
     consent_store.load()
     assert consent_store.asked is False
     assert consent_store.allows(Capability.POWER) is True
+
+
+def test_an_app_launch_allows_nothing_until_the_screen_is_answered(consent_store,
+                                                                   monkeypatch):
+    """The permission screen is on display, so its question is still open.
+
+    Treating this like the command line opened the microphone — and allowed
+    every capability — while the screen was still asking about them.
+    """
+    monkeypatch.setenv("JARVIS_REQUIRE_SESSION", "1")
+    consent_store.path.unlink(missing_ok=True)
+    consent_store.load()
+    assert consent_store.asked is False
+    assert consent_store.allows(Capability.MICROPHONE) is False
+    assert consent_store.allows(Capability.POWER) is False
+    assert not any(consent_store.snapshot()["granted"].values())
+
+    consent_store.save({Capability.MICROPHONE.value: True})
+    assert consent_store.allows(Capability.MICROPHONE) is True
+    assert consent_store.allows(Capability.POWER) is False
 
 
 def test_dry_run_never_executes():
@@ -198,3 +219,29 @@ def test_explicit_refusals_are_recognised():
     assert is_negative("nahi")
     assert is_negative("cancel karo")
     assert not is_negative("haan")
+
+
+def test_the_permission_screen_lists_exactly_the_engines_capabilities():
+    """`consent.ts` and `Capability` are kept in lockstep by hand. A capability
+    missing from the screen can never be switched on; one missing from the
+    engine is silently dropped when the screen saves."""
+    import re
+    from pathlib import Path
+
+    consent_ts = Path(__file__).resolve().parents[2] / "desktop" / "src" / "consent.ts"
+    if not consent_ts.exists():
+        pytest.skip("the desktop app is not checked out next to the engine")
+    source = consent_ts.read_text(encoding="utf-8")
+    start = source.index("export type CapabilityId")
+    union = source[start:source.index(";", start)]
+    on_screen = set(re.findall(r'"([a-z_]+)"', union))
+    listed = set(re.findall(r'^\s*id: "([a-z_]+)",', source, re.MULTILINE))
+    engine = {c.value for c in Capability}
+    assert on_screen == engine, f"type: {on_screen ^ engine}"
+    assert listed == engine, f"manifest: {listed ^ engine}"
+
+
+def test_every_capability_can_be_named_in_a_refusal():
+    """`_refuse_capability` reads the label; a missing one is a KeyError mid-turn."""
+    for capability in Capability:
+        assert capability.label and capability.label_hi

@@ -47,9 +47,11 @@ def create_transcriber(cfg=None) -> Transcriber:
             cpu_threads=cfg.cpu_threads,
             language=cfg.language,
             # The second pass exists to be right, not quick — a wider beam is
-            # exactly what we're paying for by escalating at all.
-            beam_size=max(5, cfg.beam_size),
-            best_of=max(5, cfg.best_of),
+            # what we pay for by escalating at all. Configurable, because
+            # whether greedy decoding is right enough is a measurement
+            # (`--eval`), not a principle.
+            beam_size=max(1, cfg.accurate_beam_size),
+            best_of=max(1, cfg.accurate_best_of),
         )
         local = TieredTranscriber(local, accurate, min_confidence=cfg.min_confidence)
         log.info("Speech recognition: %s → %s on low confidence",

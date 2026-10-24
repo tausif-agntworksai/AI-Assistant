@@ -15,7 +15,7 @@
  *
  *   **Every entry is explainable.** If a capability can't be described in one
  *   sentence naming what it unlocks, a user can't meaningfully consent to it.
- *   That constraint is why this list has fifteen entries rather than seventy.
+ *   That constraint is why this list is a short page rather than seventy rows.
  *
  *   **Everything is revocable.** The same screen reopens from the tray, and a
  *   change takes effect immediately — including closing the microphone.
@@ -42,7 +42,9 @@ export type CapabilityId =
   | "shell"
   | "network"
   | "messaging"
-  | "administrator";
+  | "administrator"
+  | "memory"
+  | "screen_vision";
 
 export interface CapabilitySpec {
   id: CapabilityId;
@@ -97,10 +99,10 @@ export const CAPABILITIES: CapabilitySpec[] = [
     title: "Internet",
     titleHi: "इंटरनेट",
     what:
-      "Reach Claude for anything the offline rules don't recognise, and fetch " +
-      "weather, news and the neural voices.",
+      "Reach your AI model for anything the offline rules don't recognise, and " +
+      "fetch weather, news and the neural voices.",
     whatHi:
-      "जो कमांड ऑफ़लाइन नियम नहीं समझते उनके लिए Claude, और मौसम, " +
+      "जो कमांड ऑफ़लाइन नियम नहीं समझते उनके लिए आपका AI model, और मौसम, " +
       "ख़बरें व नेचुरल आवाज़ें लाने के लिए।",
     examples: "“explain quantum computing”, “aaj ka mausam”, opening websites.",
     granted: true,
@@ -229,11 +231,13 @@ export const CAPABILITIES: CapabilitySpec[] = [
     title: "Messaging",
     titleHi: "मैसेजिंग",
     what:
-      "Open WhatsApp or your email client with a message prepared. Jarvis " +
-      "never presses send — you do.",
+      "Send messages on WhatsApp, SMS, Telegram, Signal, Slack or Google Chat, " +
+      "and email through Gmail. Jarvis reads the message and the contact it " +
+      "found back to you, and sends only after you say yes.",
     whatHi:
-      "WhatsApp या ईमेल में मैसेज तैयार करके खोलना। भेजने का बटन " +
-      "Jarvis कभी नहीं दबाता — वो आप दबाते हैं।",
+      "WhatsApp, SMS, Telegram, Signal, Slack या Google Chat पर मैसेज, और " +
+      "Gmail से ईमेल भेजना। Jarvis मैसेज और जिस contact को उसने पहचाना, दोनों " +
+      "पढ़कर सुनाता है, और आपके हाँ कहने के बाद ही भेजता है।",
     examples: "“whatsapp amit ko bolo main der se aaunga”.",
     granted: false,
   },
@@ -242,15 +246,43 @@ export const CAPABILITIES: CapabilitySpec[] = [
     title: "Camera",
     titleHi: "कैमरा",
     what:
-      "Nothing uses this today. It is listed so that if a camera feature is " +
-      "ever added, it arrives switched off and asks you first.",
+      "Take a photo with the webcam when you ask — you confirm first — and " +
+      "save it to Pictures\\Jarvis, or open the Camera app.",
     whatHi:
-      "अभी इसका कोई इस्तेमाल नहीं है। भविष्य में कैमरा फ़ीचर आया तो वो " +
-      "बंद हालत में आएगा और पहले आपसे पूछेगा।",
-    examples: "—",
+      "आपके कहने पर webcam से फ़ोटो लेना — पहले आपसे पूछकर — और उसे " +
+      "Pictures\\Jarvis में सेव करना, या Camera ऐप खोलना।",
+    examples: "“take a photo”, “photo le lo”.",
     granted: false,
     osPermission: "camera",
-    unused: true,
+  },
+  {
+    id: "memory",
+    title: "Memory",
+    titleHi: "याद रखना",
+    what:
+      "Remember things you ask Jarvis to remember, and include the relevant " +
+      "ones when it asks your AI model. Stored encrypted on this PC; view or " +
+      "delete them in the Memory tab.",
+    whatHi:
+      "आप जो याद रखने को कहें उसे याद रखना, और AI model से पूछते समय सिर्फ़ " +
+      "उससे जुड़ी बातें साथ भेजना। इसी PC पर encrypted रहता है; Memory टैब " +
+      "में देखें या मिटाएँ।",
+    examples: "“remember that my sister's name is Sana”, “yaad rakhna ki…”.",
+    granted: false,
+  },
+  {
+    id: "screen_vision",
+    title: "Looking at your screen",
+    titleHi: "स्क्रीन देखना",
+    what:
+      "When you ask and then confirm, send a picture of one window (or the " +
+      "whole screen) to your AI model so it can answer questions about it. " +
+      "Never continuous, never saved.",
+    whatHi:
+      "आपके कहने और हाँ करने पर, एक विंडो (या पूरी स्क्रीन) की तस्वीर आपके AI " +
+      "model को भेजना ताकि वो उसके बारे में जवाब दे सके। लगातार नहीं, सेव नहीं।",
+    examples: "“look at my screen”, “screen pe kya hai”, “is error ka matlab kya hai”.",
+    granted: false,
   },
 ];
 

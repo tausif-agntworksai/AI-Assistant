@@ -52,6 +52,8 @@ class CancelToken:
     #: giving up after thirty seconds does.
     reason: str = ""
     _event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _callbacks: list = field(default_factory=list, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
     def cancelled(self) -> bool:
@@ -59,11 +61,36 @@ class CancelToken:
 
     def cancel(self, reason: str = "user") -> None:
         """Ask everything working on this turn to stop at its next checkpoint."""
-        if self._event.is_set():
-            return
-        self.reason = reason
-        self._event.set()
+        with self._lock:
+            if self._event.is_set():
+                return
+            self.reason = reason
+            self._event.set()
+            callbacks, self._callbacks = self._callbacks, []
         log.info("Turn cancelled (%s)", reason)
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception as exc:  # noqa: BLE001 - a hook must not stop the others
+                log.debug("Cancel hook failed: %s", exc)
+
+    def on_cancel(self, callback) -> None:
+        """Run `callback` when the turn is cancelled — at once if it already was.
+
+        For work that can't reach a checkpoint by itself: a streamed model
+        reply blocks inside a network read, and closing the connection is the
+        only way to stop it promptly.
+        """
+        if self is NEVER:
+            return  # never fires; holding callbacks would only leak them
+        with self._lock:
+            if not self._event.is_set():
+                self._callbacks.append(callback)
+                return
+        try:
+            callback()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Cancel hook failed: %s", exc)
 
     def check(self) -> None:
         """Raise if the turn has been called off. Call this at a seam."""

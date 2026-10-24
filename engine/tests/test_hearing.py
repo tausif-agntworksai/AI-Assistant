@@ -8,6 +8,7 @@ throwing away the one-word replies that answer a confirmation prompt.
 """
 
 import numpy as np
+import pytest
 
 from jarvis.stt.base import Transcriber, Transcript, is_probable_hallucination
 from jarvis.stt.tiered import TieredTranscriber
@@ -200,3 +201,74 @@ def test_a_failed_slow_pass_is_not_remembered():
     tiered.transcribe(ONE_SECOND, 16000)
     tiered.escalate(ONE_SECOND, 16000)
     assert _Broken.calls == 2
+
+
+# --- deciding whether the second pass is worth it -----------------------------
+#
+# The decoder's confidence on real speech sat around 0.3 for both models, so
+# the 0.62 threshold sent nearly every utterance through the slow model. The
+# caller now decides from what the words mean, so the decision has to be
+# deferrable without changing what it decides.
+
+
+def test_the_fast_pass_can_be_had_alone():
+    fast, accurate = _Fake("haan", 0.3), _Fake("haan ji", 0.4)
+    result = _tiered(fast, accurate).transcribe(CLIP, RATE, escalate=False)
+    assert result.text == "haan"
+    assert accurate.calls == 0
+
+
+@pytest.mark.parametrize("fast_text, fast_conf, acc_text, acc_conf", [
+    ("chrome kholo", 0.9, "chrome kholo", 0.95),   # confident: no second pass
+    ("chrome colo", 0.4, "chrome kholo", 0.9),     # unsure: the better read wins
+    ("chrome kholo", 0.5, "chrome kolo", 0.2),     # unsure: the fast read survives
+    ("", 1.0, "volume badhao", 0.8),               # empty: second pass fills it
+])
+def test_a_deferred_second_pass_decides_exactly_as_before(fast_text, fast_conf,
+                                                          acc_text, acc_conf):
+    whole = _tiered(_Fake(fast_text, fast_conf), _Fake(acc_text, acc_conf))
+    split = _tiered(_Fake(fast_text, fast_conf), _Fake(acc_text, acc_conf))
+    first = split.transcribe(CLIP, RATE, escalate=False)
+    assert split.second_pass(CLIP, first, RATE).text == whole.transcribe(CLIP, RATE).text
+
+
+def test_the_cloud_waits_for_both_local_passes():
+    """Audio leaves the machine only after the local model has had both tries."""
+    from jarvis.stt.cloud import FallbackTranscriber
+
+    fast, accurate, cloud = _Fake("", 1.0), _Fake("", 1.0), _Fake("from the cloud")
+    fallback = FallbackTranscriber(_tiered(fast, accurate), cloud)
+
+    first = fallback.transcribe(CLIP, RATE, escalate=False)
+    assert first.text == "" and cloud.calls == 0, "the cloud was asked before the second pass"
+    assert fallback.second_pass(CLIP, first, RATE).text == "from the cloud"
+    assert accurate.calls == 1 and cloud.calls == 1
+
+
+def test_a_single_tier_setup_keeps_its_old_path():
+    """No second pass to defer: escalate=False must not skip the cloud retry."""
+    from jarvis.stt.cloud import FallbackTranscriber
+
+    local, cloud = _Fake("", 1.0), _Fake("from the cloud")
+    fallback = FallbackTranscriber(local, cloud)
+    first = fallback.transcribe(CLIP, RATE, escalate=False)
+    assert first.text == "from the cloud"
+    assert fallback.second_pass(CLIP, first, RATE) is first
+
+
+def test_a_clear_yes_is_decoded_once(monkeypatch):
+    from jarvis.orchestrator import orchestrator
+
+    fast, accurate = _Fake("haan", 0.3), _Fake("haan ji", 0.4)
+    monkeypatch.setattr(orchestrator, "transcriber", _tiered(fast, accurate))
+    assert orchestrator._hear_answer(CLIP) == "haan"
+    assert accurate.calls == 0
+
+
+def test_an_unclear_answer_still_gets_a_second_opinion(monkeypatch):
+    from jarvis.orchestrator import orchestrator
+
+    fast, accurate = _Fake("hmm", 0.3), _Fake("haan", 0.9)
+    monkeypatch.setattr(orchestrator, "transcriber", _tiered(fast, accurate))
+    assert orchestrator._hear_answer(CLIP) == "haan"
+    assert accurate.calls == 1

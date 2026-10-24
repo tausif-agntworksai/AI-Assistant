@@ -1,5 +1,6 @@
 /**
- * Build-time configuration: the Firebase project, and who counts as an admin.
+ * Build-time configuration: the Firebase project, and whether sign-in gates
+ * the assistant.
  *
  * Read from `desktop/.env` when running from the repo, and from the
  * `app.env` that `scripts/make-app-env.mjs` writes into the package when
@@ -63,9 +64,9 @@ export const firebase: FirebaseConfig = {
 export const firebaseConfigured = Boolean(firebase.apiKey && firebase.projectId);
 
 /**
- * Enforce the whole gate: verified email, admin approval, and (when enabled)
- * an authenticator app. Turning this off leaves the sign-in screen in place
- * but stops it blocking the assistant — useful while setting Firebase up.
+ * Enforce the whole gate: verified email, then an authenticator app. Turning
+ * this off leaves the sign-in screen in place but stops it blocking the
+ * assistant — useful while setting Firebase up.
  */
 export const requireAuth =
   value("JARVIS_REQUIRE_AUTH", "true").toLowerCase() !== "false" && firebaseConfigured;

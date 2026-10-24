@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 
 import numpy as np
 
@@ -44,28 +45,37 @@ class SapiSpeaker(Speaker):
         import win32com.client  # noqa: F401
 
         self.rate = rate
-        self._voice = None
+        # One SpVoice per thread. `CoInitialize` binds a COM apartment to the
+        # thread that calls it, and every reply is spoken on a fresh thread —
+        # a voice created on the first one and called from the next is a COM
+        # object used outside its apartment.
+        self._local = threading.local()
         self._lock = threading.Lock()
         self._voices: list[tuple[str, str]] = []
+        self._stop = threading.Event()
 
     def _ensure_voice(self):
-        if self._voice is not None:
-            return self._voice
+        voice = getattr(self._local, "voice", None)
+        if voice is not None:
+            return voice
         import pythoncom
         import win32com.client
 
         pythoncom.CoInitialize()
-        self._voice = win32com.client.Dispatch("SAPI.SpVoice")
-        self._voice.Rate = self.rate
+        voice = win32com.client.Dispatch("SAPI.SpVoice")
+        voice.Rate = self.rate
+        self._local.voice = voice
 
-        self._voices = []
-        for token in self._voice.GetVoices():
-            try:
-                self._voices.append((token.GetDescription(), token.GetAttribute("Language")))
-            except Exception:  # noqa: BLE001 - malformed voice tokens exist in the wild
-                continue
-        log.info("SAPI voices: %s", ", ".join(name for name, _ in self._voices) or "none")
-        return self._voice
+        if not self._voices:
+            for token in voice.GetVoices():
+                try:
+                    self._voices.append((token.GetDescription(),
+                                         token.GetAttribute("Language")))
+                except Exception:  # noqa: BLE001 - malformed voice tokens exist in the wild
+                    continue
+            log.info("SAPI voices: %s",
+                     ", ".join(name for name, _ in self._voices) or "none")
+        return voice
 
     def _select_voice(self, language: str) -> None:
         """Pick a matching installed voice, if one exists."""
@@ -93,24 +103,31 @@ class SapiSpeaker(Speaker):
         return np.zeros(0, dtype=np.float32), 16000
 
     def speak(self, text: str, language: str = "en") -> bool:
+        """Speak, polling for a stop so barge-in can cut it off. False if stopped.
+
+        The speaking thread is the only one that touches its voice: `stop()`
+        raises a flag, and this loop purges the speech from its own thread.
+        """
         text = text.strip()
         if not text:
             return True
+        self._stop.clear()
         with self._lock:
             try:
                 voice = self._ensure_voice()
                 self._select_voice(language)
                 voice.Speak(text, SVSF_ASYNC)
-                voice.WaitUntilDone(120_000)
+                deadline = time.monotonic() + 120.0
+                while not voice.WaitUntilDone(100):
+                    if self._stop.is_set():
+                        voice.Speak("", SVSF_ASYNC | SVSF_PURGE_BEFORE_SPEAK)
+                        return False
+                    if time.monotonic() > deadline:
+                        break
                 return True
             except Exception as exc:  # noqa: BLE001
                 log.error("SAPI speech failed: %s", exc)
                 return False
 
     def stop(self) -> None:
-        if self._voice is None:
-            return
-        try:
-            self._voice.Speak("", SVSF_ASYNC | SVSF_PURGE_BEFORE_SPEAK)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("SAPI stop failed: %s", exc)
+        self._stop.set()

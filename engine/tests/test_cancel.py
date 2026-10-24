@@ -64,6 +64,43 @@ def test_wait_times_out_when_nothing_happens():
     assert CancelToken().wait(0.01) is False
 
 
+def test_a_cancel_hook_runs_once_when_the_turn_is_cancelled():
+    """How a streamed reply's connection gets closed from another thread."""
+    token, calls = CancelToken(), []
+    token.on_cancel(lambda: calls.append("closed"))
+    assert calls == []
+    token.cancel("user")
+    token.cancel("user")
+    assert calls == ["closed"]
+
+
+def test_a_hook_added_after_the_cancel_runs_at_once():
+    token, calls = CancelToken(), []
+    token.cancel("user")
+    token.on_cancel(lambda: calls.append("closed"))
+    assert calls == ["closed"]
+
+
+def test_a_failing_hook_does_not_stop_the_others():
+    token, calls = CancelToken(), []
+
+    def broken():
+        raise RuntimeError("socket already gone")
+
+    token.on_cancel(broken)
+    token.on_cancel(lambda: calls.append("second"))
+    token.cancel("user")
+    assert calls == ["second"]
+
+
+def test_the_never_token_holds_no_hooks():
+    """It is shared by every caller outside a turn; holding hooks would leak them."""
+    from jarvis.cancel import NEVER
+
+    NEVER.on_cancel(lambda: None)
+    assert NEVER._callbacks == []
+
+
 # --- the slot --------------------------------------------------------------
 
 
@@ -223,3 +260,92 @@ def test_cancelling_with_nothing_running_is_harmless():
     from jarvis.orchestrator import orchestrator
 
     assert orchestrator.cancel_current_turn() is False
+
+
+# --- what "stop" actually stops --------------------------------------------
+#
+# Cancelling used to stop the audio and nothing else: no checkpoint ever looked
+# at the token, so a model turn that was told to stop still carried out its
+# actions as soon as the model answered.
+
+_NONSENSE = "zxq quibble frobnicate wombat"  # routes to no rule or example
+
+
+@pytest.fixture
+def slow_model(monkeypatch):
+    """The next unrouted utterance goes to a fake model that waits to be released."""
+    from jarvis import net
+    from jarvis.nlu import llm
+    from jarvis.nlu.llm import Action, BrainResult
+    from jarvis.orchestrator import orchestrator
+    from jarvis.permissions import consent
+    from jarvis.skills import load_all, registry
+    from jarvis.skills.registry import ok
+
+    load_all()
+    started, release = threading.Event(), threading.Event()
+    ran: list[str] = []
+    monkeypatch.setattr(type(llm.brain), "available", property(lambda self: True))
+    monkeypatch.setattr(net, "is_online", lambda: True)
+    monkeypatch.setattr(consent, "allows", lambda capability: True)
+    monkeypatch.setattr(orchestrator.cfg.assistant, "mode", "normal")
+
+    def interpret(text, language="en", context=None):
+        started.set()
+        release.wait(5)
+        return BrainResult(actions=[Action("get_time", {})], speech="Here you go.")
+
+    monkeypatch.setattr(llm.brain, "interpret", interpret)
+    monkeypatch.setattr(registry, "execute",
+                        lambda name, args, ctx: (ran.append(name), ok("done"))[1])
+    yield started, release, ran
+    release.set()
+
+
+def test_stop_while_the_model_thinks_prevents_its_actions(slow_model):
+    from jarvis.orchestrator import orchestrator
+
+    started, release, ran = slow_model
+    result: dict[str, str] = {}
+    worker = threading.Thread(
+        target=lambda: result.setdefault("reply", orchestrator.handle_text(_NONSENSE)),
+        daemon=True,
+    )
+    worker.start()
+    try:
+        assert started.wait(3), "the model was never asked"
+        assert orchestrator.handle_text("stop") == "Stopped."
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+    assert ran == [], "the model's action ran after the user said stop"
+    assert result["reply"] == "", "a cancelled turn must not speak"
+
+
+def test_a_queued_turn_cannot_take_the_running_turns_slot(slow_model):
+    """Cancelling must hit the turn that is running, not the one waiting.
+
+    The slot used to be claimed before the turn lock, so a command waiting its
+    turn took the slot, and "stop" cancelled it instead of the running one.
+    """
+    from jarvis.cancel import control
+    from jarvis.orchestrator import orchestrator
+
+    started, release, ran = slow_model
+    first = threading.Thread(target=lambda: orchestrator.handle_text(_NONSENSE),
+                             daemon=True)
+    first.start()
+    try:
+        assert started.wait(3)
+        second = threading.Thread(
+            target=lambda: orchestrator.handle_text("what's the battery"), daemon=True)
+        second.start()
+        time.sleep(0.3)  # long enough for the second turn to reach the lock
+        assert control.cancel_current("user") is True
+    finally:
+        release.set()
+        first.join(timeout=5)
+        second.join(timeout=5)
+
+    assert ran == ["get_battery"], f"expected only the queued command to run, got {ran}"

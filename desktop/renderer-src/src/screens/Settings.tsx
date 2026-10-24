@@ -28,8 +28,10 @@ import {
   ai,
   cleanError,
   consent,
+  contacts,
   type AiInfo,
   type CapabilitySpec,
+  type ContactsImportResult,
   type ModelOption,
   type ProviderMeta,
   type SpeechProviderMeta,
@@ -68,6 +70,7 @@ export function Settings({ onClose }: { onClose: () => void }) {
             <ModelSection info={info} onSaved={reload} />
             <SpeechSection info={info} onSaved={reload} />
             <PermissionsSection />
+            <ContactsSection />
             <AppearanceSection />
           </>
         )}
@@ -546,6 +549,85 @@ function PermissionRow({
 }
 
 /* ── appearance ───────────────────────────────────────────────────────── */
+
+/* ── contacts ─────────────────────────────────────────────────────────── */
+
+/**
+ * "Message Sana" can only find Sana in an address book, and importing one
+ * used to be a command-line flag — so every real attempt failed against an
+ * empty list, after the user had already confirmed the message out loud.
+ */
+function ContactsSection() {
+  const [total, setTotal] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{
+    kind: "ok" | "warn" | "danger";
+    text: string;
+  } | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setTotal((await contacts.count()).total);
+    } catch {
+      setTotal(null);
+    }
+  }, []);
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const run = async (importer: () => Promise<ContactsImportResult>) => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const result = await importer();
+      if (result.cancelled) return;
+      if (result.error) {
+        setMessage({ kind: "danger", text: result.error });
+      } else if (result.imported) {
+        setMessage({ kind: "ok", text: `Imported ${result.imported} contacts.` });
+      } else {
+        setMessage({
+          kind: "warn",
+          text: "Nothing to import — no contacts with a number or an email were found.",
+        });
+      }
+      await refresh();
+    } catch (err) {
+      setMessage({ kind: "danger", text: cleanError(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="panel section">
+      <div className="section-head">
+        <h3>Contacts</h3>
+        {total !== null && <Badge kind={total ? "ok" : "warn"}>{total} saved</Badge>}
+      </div>
+      <p className="section-note">
+        “Message Sana” needs Sana in here. Export your contacts from your phone
+        or Google Contacts as a <strong>.vcf</strong> or <strong>.csv</strong>{" "}
+        file and import it. They stay on this PC; importing again replaces the
+        last import, and numbers you saved by voice are kept.
+      </p>
+      {message && <Note kind={message.kind}>{message.text}</Note>}
+      <div className="section-actions">
+        <Button disabled={busy} onClick={() => void run(contacts.importFile)}>
+          {busy ? "Importing…" : "Import .vcf / .csv…"}
+        </Button>
+        <Button
+          variant="secondary"
+          disabled={busy}
+          onClick={() => void run(contacts.importWindows)}
+        >
+          Import Windows contacts
+        </Button>
+      </div>
+    </section>
+  );
+}
 
 function AppearanceSection() {
   const [theme, setTheme] = useTheme();

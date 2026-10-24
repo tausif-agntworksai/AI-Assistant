@@ -209,10 +209,41 @@ class FallbackTranscriber(Transcriber):
         *,
         short_answer: bool = False,
         hint: str | None = None,
+        escalate: bool = True,
     ) -> Transcript:
+        if not escalate and self._tiered:
+            # The fast pass alone. The cloud is reached only through
+            # `second_pass`, after both local passes have had their turn — the
+            # promise is that audio leaves the machine only once they've failed.
+            return self.local.transcribe(audio, sample_rate, short_answer=short_answer,
+                                         hint=hint, escalate=False)
         result = self.local.transcribe(
             audio, sample_rate, short_answer=short_answer, hint=hint
         )
+        return self._cloud_if_empty(result, audio, sample_rate, short_answer, hint)
+
+    def second_pass(
+        self,
+        audio: np.ndarray,
+        first: Transcript,
+        sample_rate: int = 16000,
+        *,
+        short_answer: bool = False,
+        hint: str | None = None,
+    ) -> Transcript:
+        """The local second opinion, then the cloud if both came back empty."""
+        if not self._tiered:
+            return first  # one local pass, already followed by the cloud
+        result = self.local.second_pass(audio, first, sample_rate,
+                                        short_answer=short_answer, hint=hint)
+        return self._cloud_if_empty(result, audio, sample_rate, short_answer, hint)
+
+    @property
+    def _tiered(self) -> bool:
+        return callable(getattr(self.local, "second_pass", None))
+
+    def _cloud_if_empty(self, result: Transcript, audio: np.ndarray, sample_rate: int,
+                        short_answer: bool, hint: str | None) -> Transcript:
         if result.is_empty and audio.shape[0] / sample_rate >= 0.5:
             log.info("Local recognition came back empty — retrying in the cloud")
             cloud_result = self.cloud.transcribe(

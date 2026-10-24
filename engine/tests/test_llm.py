@@ -278,3 +278,42 @@ def test_gemini_message_roles_are_translated():
     ])
     assert [m["role"] for m in converted] == ["user", "model"]
     assert converted[0]["parts"] == [{"text": "chrome kholo"}]
+
+
+# --- one call per question --------------------------------------------------
+
+
+def test_a_question_is_one_model_call_not_two():
+    """`answer_question` and `translate_text` ask the model themselves.
+
+    Offered to the model as tools, a question could become a tool call whose
+    skill then asked the model again — two round trips, each several seconds,
+    for one answer. The model answers and translates in its own reply instead.
+    """
+    from jarvis.skills import load_all, registry
+
+    load_all()
+    offered = {schema["name"] for schema in registry.tool_schemas()}
+    assert "answer_question" not in offered
+    assert "translate_text" not in offered
+    # The model can't see the clipboard, so this one still needs its skill.
+    assert "summarize_clipboard" in offered
+
+
+def test_the_translate_rules_still_reach_the_skill():
+    from jarvis.nlu.rules import route
+
+    intent = route("translate good morning to hindi")
+    assert intent is not None and intent.skill == "translate_text"
+
+
+def test_no_key_points_at_settings_not_at_a_file(monkeypatch):
+    """Keys live in the app now; the old reply sent people to edit `.env`."""
+    from jarvis.nlu import llm as brain_module
+    from jarvis.skills.knowledge import summarize_clipboard
+
+    monkeypatch.setattr(type(brain_module.brain), "available", property(lambda self: False))
+    monkeypatch.setattr("pyperclip.paste", lambda: "x" * 200)
+    result = summarize_clipboard()
+    assert not result.ok
+    assert ".env" not in result.text("en") and "settings" in result.text("en").lower()

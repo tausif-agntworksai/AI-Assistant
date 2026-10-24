@@ -79,6 +79,28 @@ def list_models(api_key: str) -> list[ModelInfo]:
     return found or list(KNOWN_MODELS)
 
 
+def _request(system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+             model: str, max_tokens: int, effort: str) -> dict[str, Any]:
+    """The arguments of one turn — shared by the plain and the streamed call."""
+    return dict(
+        model=model or DEFAULT_MODEL,
+        max_tokens=max_tokens,
+        # Marked for caching: the system prompt carries the installed-app
+        # list and is identical between turns, so it is worth the marker.
+        # Nothing volatile may go in here or the prefix changes every
+        # request and the cache never hits.
+        system=[{
+            "type": "text",
+            "text": system,
+            "cache_control": {"type": "ephemeral"},
+        }],
+        messages=messages,
+        tools=tools,
+        thinking={"type": "adaptive"},
+        output_config={"effort": effort},
+    )
+
+
 def complete(
     system: str,
     messages: list[dict[str, Any]],
@@ -87,28 +109,71 @@ def complete(
     model: str,
     max_tokens: int = 2048,
     effort: str = "low",
+    **_: Any,
 ) -> Completion:
+    """One turn. `**_` keeps a new keyword from the Brain from becoming a
+    TypeError that takes this provider offline (see openai_compatible)."""
     try:
         response = _client(api_key).messages.create(
-            model=model or DEFAULT_MODEL,
-            max_tokens=max_tokens,
-            # Marked for caching: the system prompt carries the installed-app
-            # list and is identical between turns, so it is worth the marker.
-            # Nothing volatile may go in here or the prefix changes every
-            # request and the cache never hits.
-            system=[{
-                "type": "text",
-                "text": system,
-                "cache_control": {"type": "ephemeral"},
-            }],
-            messages=messages,
-            tools=tools,
-            thinking={"type": "adaptive"},
-            output_config={"effort": effort},
+            **_request(system, messages, tools, model, max_tokens, effort)
         )
     except Exception as exc:  # noqa: BLE001
         raise _wrap(exc) from exc
+    return _completion_from(response)
 
+
+def stream(
+    system: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    api_key: str,
+    model: str,
+    max_tokens: int = 2048,
+    effort: str = "low",
+    *,
+    on_event,
+    cancel=None,
+    **_: Any,
+) -> Completion:
+    """The same turn, with text handed to `on_event` as it is written.
+
+    Thinking is never passed on — only `text` deltas, and the start of a
+    tool_use block, which is when the model's own words stop counting.
+    """
+    import httpx
+
+    from ..cancel import Cancelled
+    from .streaming import StreamEvent, _ended_early
+
+    try:
+        with _client(api_key).messages.stream(
+            **_request(system, messages, tools, model, max_tokens, effort)
+        ) as live:
+            if cancel is not None:
+                cancel.on_cancel(live.close)
+            for event in live:
+                if cancel is not None:
+                    cancel.check()
+                if event.type == "content_block_start" and \
+                        getattr(event.content_block, "type", "") == "tool_use":
+                    on_event(StreamEvent("tool"))
+                elif event.type == "text" and getattr(event, "text", ""):
+                    on_event(StreamEvent("text", event.text))
+            response = live.get_final_message()
+    except Cancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if cancel is not None and cancel.cancelled:
+            raise Cancelled(cancel.reason or "cancelled") from exc
+        if isinstance(exc, httpx.TransportError):
+            raise _ended_early("anthropic") from exc
+        raise _wrap(exc) from exc
+    if getattr(response, "stop_reason", None) is None:
+        raise _ended_early("anthropic")
+    return _completion_from(response)
+
+
+def _completion_from(response: Any) -> Completion:
     # A safety classifier can decline the request while the HTTP call still
     # succeeds, so this has to be checked before reading content.
     if response.stop_reason == "refusal":
@@ -139,4 +204,5 @@ PROVIDER = Provider(
     list_models=list_models,
     complete=complete,
     known_models=KNOWN_MODELS,
+    stream=stream,
 )

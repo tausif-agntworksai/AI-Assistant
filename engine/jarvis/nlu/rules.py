@@ -396,6 +396,22 @@ def _find(words: list[str], needle: str, start: int = 0) -> int | None:
     return None
 
 
+#: "Remember that …" said in Devanagari. Normalisation romanises it, so the
+#: fact is recovered from the original words instead — a Hindi voice reading
+#: back romanised Hindi mangles it.
+_REMEMBER_DEVANAGARI = re.compile(
+    r"याद\s*रख\S*(?:\s+(?:लो|लेना|लीजिए|दो))?\s+(?:कि\s+)?(?P<fact>.+?)[\s।.!?]*$")
+
+
+def _fact(m: re.Match[str], normalised: str, raw: str) -> dict[str, Any]:
+    """The fact to remember, in the user's own words where they can be found."""
+    target = m.group("target").strip()
+    if raw and re.search(r"[ऀ-ॿ]", raw):
+        found = _REMEMBER_DEVANAGARI.search(raw)
+        return {"fact": found.group("fact").strip() if found else target}
+    return {"fact": _body_from_raw(target, raw)}
+
+
 def _minutes(m: re.Match[str], text: str) -> dict[str, Any]:
     value = parse_number(text)
     if value is None:
@@ -458,6 +474,48 @@ RULES: list[tuple[re.Pattern[str], str, Builder]] = [
          r"tum kaun ho|aap kaun ho|kya kar sakte ho|kya kar sakta hai|"
          r"tumhe kya aata hai)$"),
      "who_are_you", _none),
+
+    # --- memory (before power and windows: "sab bhool jao" is not a window
+    # to switch to) ---
+    # Reading back and forgetting come before remembering, so "what do you
+    # remember" is a question and never a fact to store. Devanagari arrives
+    # romanised its own way ("yad rakhana", "bhul jao", "tumhen"), hence the
+    # loose spellings.
+    (_rx(r"^(?:what|whatever)\s+(?:do|did)\s+(?:you|u)\s+(?:remember|know)\s+"
+         r"(?:about|regarding)\s+(?P<target>.+)$"),
+     "recall_facts", lambda m, t: {"topic": m.group("target").strip()}),
+    (_rx(r"^(?:what|whatever)\s+(?:do|did)\s+(?:you|u)\s+remember$"), "recall_facts", _none),
+    (_rx(r"^(?:do|did)\s+(?:you|u)\s+remember\s+(?:about\s+)?(?P<target>.+)$"),
+     "recall_facts", lambda m, t: {"topic": m.group("target").strip()}),
+    (_rx(r"^what\s+(?:did|have)\s+i\s+(?:asked?|told|tell)\s+you\s+to\s+remember$"),
+     "recall_facts", _none),
+    (_rx(r"^(?:tumhe|tumhen|tumhein|tumko|aapko|apko|tujhe)\s+(?P<target>.+?)\s+(?:ke\s+)?"
+         r"(?:baare|bare)\s+(?:me|mein|men)\s+kya\s+ya+d\s+hai$"),
+     "recall_facts", lambda m, t: {"topic": m.group("target").strip()}),
+    (_rx(r"^(?:tumhe|tumhen|tumhein|tumko|aapko|apko|tujhe)\s+kya\s+(?:kya\s+)?ya+d\s+hai$"),
+     "recall_facts", _none),
+    (_rx(r"^(?:forget|delete|erase)\s+everything(?:\s+you\s+(?:remember|know))?$"),
+     "forget_all_memory", _none),
+    (_rx(r"^(?:sab|sab\s+kuch|sabkuch)\s+bh(?:oo|u|uu)l\s+jaa?o$"), "forget_all_memory", _none),
+    # Not a bare "forget that" / "forget about it": those mean "never mind".
+    (_rx(r"^(?:forget|bh(?:oo|u|uu)l\s+jaa?o)\s+(?:that\s+|ki\s+|about\s+)?"
+         r"(?!(?:it|that|this|about\s+it)$)(?P<target>.+)$"),
+     "forget_fact", lambda m, t: {"what": m.group("target").strip()}),
+    # Not "remember to …": that is a reminder, and stays with the model.
+    (_rx(r"^(?:remember|ya+d\s+rakh(?:a?na|o|lo|\s+lo|\s+lena|\s+lijiye)?)\s+"
+         r"(?:that\s+|ki\s+)?(?!to\s)(?P<target>.+)$"),
+     "remember_fact", _fact),
+
+    # --- looking at the screen (before the window rules and the app
+    # catch-alls: "screen dikhao" is not an app called "screen", and fuzzy
+    # matching read "what's on the screen" as locking it) ---
+    (_rx(r"^(?:look\s+at|check|read|see|scan)\s+(?:my|the|this|is|meri|mera)\s+"
+         r"(?:screen|window|page)$"), "look_at_screen", _none),
+    (_rx(r"^(?:whats|what\s+is)\s+on\s+(?:my|the|this)\s+screen$"), "look_at_screen", _none),
+    (_rx(r"^(?:meri\s+|mere\s+|is\s+)?screen\s+(?:pe|par|pr|me|mein)\s+kya\s+"
+         r"(?:hai|dikh\s+raha\s+hai|likha\s+hai|chal\s+raha\s+hai)$"), "look_at_screen", _none),
+    (_rx(r"^(?:meri\s+|mera\s+|is\s+)?screen\s+(?:dekho|dekh\s+lo|dekhna|dikhao|"
+         r"padho|padh\s+lo)$"), "look_at_screen", _none),
 
     # --- system power (before app rules: "computer band karo" is not an app) --
     (_rx(rf"^(?:{V('shutdown')})(?:\s+(?:the\s+)?(?:pc|computer|laptop|system))?$"),

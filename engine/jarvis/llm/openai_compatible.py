@@ -98,6 +98,30 @@ def _to_openai_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+def _to_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Content that is a list of blocks (a picture and a question) → OpenAI parts.
+
+    Plain string content passes through untouched, which is every message
+    except a "look at my screen" request.
+    """
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            out.append(message)
+            continue
+        parts: list[dict[str, Any]] = []
+        for block in content:
+            if block.get("type") == "image":
+                source = block.get("source") or {}
+                parts.append({"type": "image_url", "image_url": {
+                    "url": f"data:{source.get('media_type')};base64,{source.get('data')}"}})
+            elif block.get("type") == "text":
+                parts.append({"type": "text", "text": str(block.get("text") or "")})
+        out.append({**message, "content": parts})
+    return out
+
+
 def _parse_arguments(raw: Any, name: str) -> dict[str, Any]:
     """Tool arguments arrive as a JSON *string*, and sometimes a broken one.
 
@@ -192,15 +216,7 @@ def make_provider(flavour: Flavour) -> Provider:
         from one place that cannot see it, so a parameter added there must
         never again take four providers offline.
         """
-        body: dict[str, Any] = {
-            "model": model or flavour.default_model,
-            "max_tokens": max_tokens,
-            "messages": [{"role": "system", "content": system}, *messages],
-        }
-        if tools:
-            body["tools"] = _to_openai_tools(tools)
-            body["tool_choice"] = "auto"
-
+        body = _body(system, messages, tools, model, max_tokens)
         payload = _post(flavour, check_key_shape(api_key), body, REQUEST_TIMEOUT)
         choice = (payload.get("choices") or [{}])[0]
         message = choice.get("message") or {}
@@ -222,6 +238,44 @@ def make_provider(flavour: Flavour) -> Provider:
             refused=choice.get("finish_reason") == "content_filter",
         )
 
+    def stream(
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        api_key: str,
+        model: str,
+        max_tokens: int = 2048,
+        effort: str = "low",
+        *,
+        on_event,
+        cancel=None,
+        **_: Any,
+    ) -> Completion:
+        """`complete`, streamed. Same body plus `"stream": true`."""
+        from .streaming import parse_chat_sse, post_sse
+
+        body = _body(system, messages, tools, model, max_tokens)
+        body["stream"] = True
+        return post_sse(
+            f"{flavour.base_url}/chat/completions",
+            {"Authorization": f"Bearer {check_key_shape(api_key)}",
+             "Content-Type": "application/json"},
+            body, label=flavour.label, provider=flavour.id, cancel=cancel,
+            parse=lambda events: parse_chat_sse(events, on_event, cancel, flavour.id),
+        )
+
+    def _body(system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+              model: str, max_tokens: int) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": model or flavour.default_model,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "system", "content": system}, *_to_openai_messages(messages)],
+        }
+        if tools:
+            body["tools"] = _to_openai_tools(tools)
+            body["tool_choice"] = "auto"
+        return body
+
     return Provider(
         id=flavour.id,
         label=flavour.label,
@@ -231,6 +285,7 @@ def make_provider(flavour: Flavour) -> Provider:
         list_models=list_models,
         complete=complete,
         known_models=flavour.known_models,
+        stream=stream,
     )
 
 

@@ -9,7 +9,7 @@ the decision: wording changes, actions do not.
 import pytest
 from pathlib import Path
 
-from jarvis.voice import Voice, trim
+from jarvis.voice import Voice, trim, trim_stream
 
 
 # --- what gets trimmed -----------------------------------------------------
@@ -120,6 +120,40 @@ def test_filler_from_a_real_action_becomes_an_acknowledgement():
 
 def test_a_real_reply_is_preferred_over_an_acknowledgement():
     assert Voice().compose("Opening Chrome.", acted=True) == "Opening Chrome."
+
+
+# --- one sentence at a time (a streamed reply) ------------------------------
+
+
+def test_the_opening_sentence_loses_its_hedges():
+    assert trim_stream("Of course, the battery is at 65 percent.", opening=True) \
+        == "The battery is at 65 percent."
+
+
+def test_markers_are_only_stripped_from_the_opening():
+    """Mid-reply, "well," is doing real work and stays."""
+    assert trim_stream("Well, that depends on the day.") == "Well, that depends on the day."
+
+
+def test_an_opening_offer_is_dropped_but_the_answer_after_it_is_kept():
+    assert trim_stream("I'd be happy to help with that.", opening=True) == ""
+    assert trim_stream("The capital is Canberra.") == "The capital is Canberra."
+
+
+@pytest.mark.parametrize("closing", ["Is there anything else I can help you with?",
+                                     "Let me know if you need anything else.",
+                                     "Sure."])
+def test_a_sentence_that_is_only_filler_is_dropped(closing):
+    assert trim_stream(closing) == ""
+
+
+def test_a_trailing_offer_is_cut_from_a_real_sentence():
+    assert trim_stream("It is 4 PM in Tokyo. Anything else?") == "It is 4 PM in Tokyo."
+
+
+def test_a_streamed_hindi_sentence_is_left_alone():
+    sentence = "ज़रूर, बैटरी पैंसठ प्रतिशत है।"
+    assert trim_stream(sentence, opening=True) == sentence
 
 
 # --- the separation that justifies the module ------------------------------

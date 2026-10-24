@@ -301,6 +301,31 @@ export class Engine {
     return body.model ?? model;
   }
 
+  /**
+   * Imports an address book. The engine reads the file at `path` itself, so
+   * the contents never pass through this process or a page. Throws the
+   * engine's own message ("Choose a .csv or .vcf contacts export.") on failure.
+   */
+  async importContacts(
+    body: { path: string } | { windows: true }
+  ): Promise<{ imported: number; total: number }> {
+    const response = await fetch(`${this.url}/contacts/import`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.apiToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    const result = (await response.json().catch(() => ({}))) as {
+      imported?: number;
+      total?: number;
+      error?: string;
+    };
+    if (!response.ok) throw new Error(result.error ?? "Couldn't import those contacts.");
+    return { imported: result.imported ?? 0, total: result.total ?? 0 };
+  }
+
   async listModels(provider: string, apiKey: string): Promise<unknown[]> {
     const response = await fetch(`${this.url}/llm/models`, {
       method: "POST",

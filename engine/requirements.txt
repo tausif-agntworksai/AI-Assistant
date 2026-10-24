@@ -19,7 +19,10 @@ onnxruntime>=1.20
 faster-whisper>=1.1.0
 
 # --- Text to speech ---
-edge-tts>=7.0.0
+# Microsoft's endpoint refuses outdated clients outright: on 24 Oct 2026 7.2.8
+# got HTTP 403 on every request while 7.3.1 was served normally. Older releases
+# stop working whenever the client token rotates, so keep this floor current.
+edge-tts>=7.3.1
 
 # --- Brain ---
 anthropic>=0.60.0

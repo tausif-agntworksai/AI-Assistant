@@ -8,6 +8,7 @@ happens on the consumer thread.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import queue
 import threading
@@ -242,6 +243,25 @@ class AudioCapture:
             if block is None:
                 break
             yield block
+
+    def poll(self, timeout: float) -> np.ndarray | None:
+        """One block, or None if none arrived within `timeout`.
+
+        For the listen thread while it waits on something else — a reply the
+        model is still writing — and must keep hearing the wake word. Still
+        the one reader of this queue; only the waiting differs from `blocks`.
+        """
+        if not self._running.is_set():
+            return None
+        try:
+            block = self._queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if block is None:
+            # The stop sentinel belongs to `blocks`; leave it for the loop.
+            with contextlib.suppress(queue.Full):
+                self._queue.put_nowait(None)
+        return block
 
     def drain(self) -> None:
         """Discard buffered audio.

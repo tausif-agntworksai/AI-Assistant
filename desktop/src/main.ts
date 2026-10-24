@@ -376,7 +376,12 @@ async function syncEngineState(): Promise<void> {
       await engine.pushConsent(consentStore.all() as unknown as Record<string, boolean>);
     }
     const status = sessionManager.status();
-    const allowed = !requireAuth || status.state === "ready";
+    // Answering the permission screen is part of the gate. Until it is
+    // answered the engine has nothing to enforce, so it stays locked — a
+    // launch with sign-in switched off used to unlock here and open the
+    // microphone while the permission screen was still asking about it.
+    const allowed =
+      !consentStore.needsAsking && (!requireAuth || status.state === "ready");
 
     if (allowed) {
       // Keys are stored per account, so they are loaded here rather than at
@@ -651,6 +656,44 @@ app.whenReady().then(async () => {
       await engine.pushSpeech("", "");
     }
     return keyStore.summary();
+  });
+
+  // ── contacts ──────────────────────────────────────────────────────────
+  //
+  // "Message Sana" needs Sana in the address book, and importing one used to
+  // be a command-line flag. The file dialog runs here; the page is told only
+  // how many contacts landed.
+  ipcMain.handle("contacts:importFile", async () => {
+    if (!win || !engineReady) return { error: "Jarvis is still starting." };
+    const choice = await dialog.showOpenDialog(win, {
+      title: "Import contacts",
+      properties: ["openFile"],
+      filters: [{ name: "Contacts (.csv, .vcf)", extensions: ["csv", "vcf"] }],
+    });
+    if (choice.canceled || !choice.filePaths[0]) return { cancelled: true };
+    try {
+      return await engine.importContacts({ path: choice.filePaths[0] });
+    } catch (err) {
+      return { error: (err as Error).message };
+    }
+  });
+
+  ipcMain.handle("contacts:importWindows", async () => {
+    if (!engineReady) return { error: "Jarvis is still starting." };
+    try {
+      return await engine.importContacts({ windows: true });
+    } catch (err) {
+      return { error: (err as Error).message };
+    }
+  });
+
+  ipcMain.handle("contacts:count", async () => {
+    if (!engineReady) return { total: 0 };
+    try {
+      return await engine.call<{ total: number }>("/contacts/count");
+    } catch {
+      return { total: 0 };
+    }
   });
 
   sessionManager.on("change", (status: AuthStatus) => {

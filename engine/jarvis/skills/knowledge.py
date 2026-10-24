@@ -6,11 +6,30 @@ import logging
 import urllib.parse
 
 from ..permissions import Risk
-from .registry import SkillContext, fail, ok, skill
+from .registry import SkillContext, SkillResult, fail, ok, skill
 
 log = logging.getLogger(__name__)
 
 
+def _needs_key() -> SkillResult:
+    """No model to ask: say so, and open settings, as the orchestrator does.
+
+    These used to point at an Anthropic key in `.env`, which stopped being true
+    when keys moved into the app and the provider became the user's choice.
+    """
+    from ..bus import Event, bus
+
+    bus.publish(Event.NEEDS_KEY, reason="no-api-key")
+    return fail(
+        "I need an AI key for that one — I've opened settings.",
+        "इसके लिए मुझे एक AI key चाहिए। Settings खोल दी है।",
+        detail="no api key",
+    )
+
+
+# Hidden from the model's tool list. Asked a question, the model should simply
+# answer it; offered this tool instead, it could call it, and the skill then
+# asked the model a second time — two round trips for one answer.
 @skill(
     name="answer_question",
     description=(
@@ -27,16 +46,14 @@ log = logging.getLogger(__name__)
     needs_network=True,
     network_label="Answering questions like that",
     network_label_hi="Aise sawaal ka jawab dena",
+    hidden=True,
 )
 def answer_question(question: str, ctx: SkillContext = None) -> object:
     from ..nlu.llm import brain
 
     language = ctx.language if ctx else "en"
     if not brain.available:
-        return fail(
-            "I need an Anthropic API key to answer that. Add one to the .env file.",
-            "Iska jawab dene ke liye Anthropic API key chahiye. .env me daal dijiye.",
-        )
+        return _needs_key()
 
     answer = brain.ask(question, language)
     if not answer:
@@ -58,6 +75,9 @@ def answer_question(question: str, ctx: SkillContext = None) -> object:
     needs_network=True,
     network_label="Translation",
     network_label_hi="Translate karna",
+    # Reached by the "translate …" rules. Hidden from the model for the same
+    # reason as answer_question: it can translate in its own reply, in one call.
+    hidden=True,
 )
 def translate_text(text: str, target_language: str = "", ctx: SkillContext = None) -> object:
     from ..nlu.llm import brain
@@ -66,8 +86,7 @@ def translate_text(text: str, target_language: str = "", ctx: SkillContext = Non
     if not content:
         return fail("What should I translate?", "Kya translate karun?")
     if not brain.available:
-        return fail("Translation needs an Anthropic API key.",
-                    "Translate karne ke liye API key chahiye.")
+        return _needs_key()
 
     language = ctx.language if ctx else "en"
     # Default to the opposite of whatever was spoken.
@@ -111,8 +130,7 @@ def summarize_clipboard(ctx: SkillContext = None) -> object:
         return fail("There isn't enough on the clipboard to summarise.",
                     "Clipboard me summarise karne layak kuch nahi hai.")
     if not brain.available:
-        return fail("Summarising needs an Anthropic API key.",
-                    "Summary ke liye API key chahiye.")
+        return _needs_key()
 
     language = ctx.language if ctx else "en"
     answer = brain.ask(

@@ -33,14 +33,16 @@ for package in BUNDLE:
     hiddenimports += package_hidden
 
 # Every skill module is imported by name at runtime, so static analysis can't
-# see them.
+# see them. Listed from the directory rather than by hand: a hand-kept list
+# here silently dropped `camera` and `calls` from the installed app, and
+# `--doctor` (run on the frozen build by build-engine.ps1) now fails if any
+# module in `jarvis.skills._MODULES` cannot be imported.
+from pathlib import Path
+
 hiddenimports += [
-    f"jarvis.skills.{name}"
-    for name in (
-        "apps", "web", "system", "windows_mgr", "media", "volume",
-        "display", "device", "files", "productivity", "messaging", "knowledge",
-        "social",
-    )
+    f"jarvis.skills.{path.stem}"
+    for path in sorted((Path(SPECPATH) / "jarvis" / "skills").glob("*.py"))
+    if path.stem != "__init__"
 ]
 # The model providers are built inside `_build_registry()` rather than imported
 # at module scope, so static analysis misses them too. Without these the frozen
@@ -63,6 +65,16 @@ hiddenimports += [
 # goes missing exactly when someone is already trying to work out why the
 # microphone is not behaving.
 hiddenimports += ["jarvis.audio.wake_tune"]
+
+# Imported inside the functions that use them — so a missing piece costs one
+# feature rather than the start-up — and so, like the diagnostics above, out
+# of PyInstaller's sight: memory and screen vision with their encryption and
+# window capture, the streamed model reply, the hearing policy, the turn
+# detector and the evaluation harness.
+hiddenimports += [
+    "jarvis.memory", "jarvis.screen", "jarvis.llm.streaming", "jarvis.stt.policy",
+    "jarvis.audio.turn", "jarvis.evaluate", "win32crypt", "win32ui", "mss", "mss.tools",
+]
 
 # OpenCV is imported inside `take_photo` so that a machine without it loses one
 # skill rather than failing to start. PyInstaller cannot see that import, and

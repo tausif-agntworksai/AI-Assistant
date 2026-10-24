@@ -41,13 +41,21 @@ class _FakeOrchestrator:
         self.resumed = 0
         self.paused = 0
         self.consent_applied = 0
+        self.answers = []
+        self.spoken = []
+        self.stopped_speaking = 0
 
-    def handle_text(self, text, language="en", source="text", dry_run=False):
+    def handle_text(self, text, language="en", source="text", dry_run=False, *, speak=False):
         self.commands.append((text, language, source, dry_run))
+        if speak:
+            self.spoken.append(text)
         return f"handled: {text}"
 
     def speak(self, text, language="en"):
         return True
+
+    def stop_speaking(self):
+        self.stopped_speaking += 1
 
     def trigger_listen(self):
         self.listen_calls += 1
@@ -60,6 +68,10 @@ class _FakeOrchestrator:
 
     def apply_consent(self):
         self.consent_applied += 1
+
+    def answer_confirmation(self, approved):
+        self.answers.append(approved)
+        return True
 
     def microphone_health(self):
         return {"open": True, "reason": None}
@@ -396,10 +408,86 @@ def test_websocket_without_the_token_is_closed(client):
 
 
 def test_websocket_runs_a_command(client):
+    import time
+
     with client.websocket_connect("/ws", subprotocols=[WS_PROTOCOL, API_TOKEN]) as ws:
         ws.receive_json()  # the replayed state frame
         ws.send_json({"type": "command", "text": "battery kitni hai"})
-        # The command runs on a worker thread; the assertion below only needs
-        # the send to have been accepted without closing the socket.
+        # The command runs as a task on a worker thread, so the socket stays
+        # free while it runs; wait for it rather than assume it was inline.
         ws.send_json({"type": "listen"})
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not client.orchestrator.commands:
+            time.sleep(0.01)
     assert any(c[0] == "battery kitni hai" for c in client.orchestrator.commands)
+
+
+def test_a_confirmation_can_be_answered_on_screen(client):
+    """A typed command's question is answered by a click, over the same socket."""
+    import time
+
+    with client.websocket_connect("/ws", subprotocols=[WS_PROTOCOL, API_TOKEN]) as ws:
+        ws.receive_json()
+        ws.send_json({"type": "confirm_answer", "approved": True})
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not client.orchestrator.answers:
+            time.sleep(0.01)
+    assert client.orchestrator.answers == [True]
+
+
+def test_an_on_screen_answer_is_refused_while_locked(client, monkeypatch):
+    monkeypatch.setenv("JARVIS_REQUIRE_SESSION", "1")
+    session.lock("test")
+    try:
+        with client.websocket_connect("/ws", subprotocols=[WS_PROTOCOL, API_TOKEN]) as ws:
+            ws.receive_json()
+            ws.send_json({"type": "confirm_answer", "approved": True})
+            reply = ws.receive_json()
+            while reply.get("type") != "error":
+                reply = ws.receive_json()
+        assert client.orchestrator.answers == []
+    finally:
+        session.unlock("tester@example.com", "uid-1", ttl_sec=600)
+
+
+# --- contacts ----------------------------------------------------------------
+
+
+def test_a_contacts_import_reads_the_file_the_app_picked(client, monkeypatch, tmp_path):
+    from jarvis import contacts
+
+    seen: list = []
+    monkeypatch.setattr(contacts, "import_file", lambda path: (seen.append(path), 3)[1])
+    monkeypatch.setattr(contacts, "entries", lambda: [object()] * 3)
+    export = tmp_path / "phone.vcf"
+    export.write_text("BEGIN:VCARD\nEND:VCARD\n", encoding="utf-8")
+
+    response = client.post("/contacts/import", json={"path": str(export)})
+    assert response.status_code == 200
+    assert response.json() == {"imported": 3, "total": 3}
+    assert seen == [export]
+
+
+def test_a_contacts_import_reads_nothing_but_an_export(client, tmp_path):
+    """The endpoint reads whatever path it is handed, so it checks it too."""
+    other = tmp_path / "notes.txt"
+    other.write_text("not contacts", encoding="utf-8")
+    assert client.post("/contacts/import", json={"path": str(other)}).status_code == 400
+    missing = tmp_path / "missing.vcf"
+    assert client.post("/contacts/import", json={"path": str(missing)}).status_code == 400
+
+
+def test_contacts_are_refused_while_locked(client, monkeypatch):
+    """An address book is personal data; a locked engine shows none of it."""
+    monkeypatch.setenv("JARVIS_REQUIRE_SESSION", "1")
+    session.lock("test")
+    try:
+        assert client.get("/contacts/count").status_code == 423
+        assert client.post("/contacts/import", json={"windows": True}).status_code == 423
+    finally:
+        session.unlock("tester@example.com", "uid-1", ttl_sec=600)
+
+
+def test_contacts_routes_need_the_token(anonymous):
+    assert anonymous.get("/contacts/count").status_code == 401
+    assert anonymous.post("/contacts/import", json={"windows": True}).status_code == 401

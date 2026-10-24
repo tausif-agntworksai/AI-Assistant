@@ -50,6 +50,14 @@ vad:
   max_utterance_sec: 15    # hard cap so a stuck mic can't record forever
   preroll_ms: 600          # audio kept from *before* speech started
   no_speech_timeout_sec: 6 # how long to wait for you to start talking
+  # Semantic end of turn (Smart Turn v3.2, ~9 MB, downloaded on first use).
+  # When a pause reaches turn_probe_ms, the model judges from the speech
+  # itself whether you have finished; "finished" ends the turn there, so it
+  # can only end sooner than the silence windows above, never later. Off
+  # until --eval on your own recordings shows it doesn't cut commands short.
+  turn_detector: none      # none | smart_turn
+  turn_probe_ms: 200
+  turn_threshold: 0.5
 
 stt:
   backend: local           # local | cloud
@@ -60,10 +68,21 @@ stt:
   model: base              # tiny | base | small | medium  (the fast pass)
   accurate_model: small    # the second opinion; set to "" to turn it off
   escalate: true
+  # What decides whether the second opinion runs. `route` keeps the fast
+  # transcript when it hit a rule for a skill with only closed parameters
+  # (numbers, on/off, nothing at all) or an app name the index is certain of;
+  # otherwise it falls back to `confidence`. On real speech the confidence
+  # sat around 0.3 for both models, so `confidence` alone re-decoded nearly
+  # every utterance.
+  escalation: route        # route | confidence
   min_confidence: 0.62     # below this the fast pass is re-checked
+  # Beam search for the second opinion: 5 is careful, 1 is greedy and about
+  # twice as fast. Measure on your own voice with --record-eval / --eval.
+  accurate_beam_size: 5
+  accurate_best_of: 5
   compute_type: int8       # int8 is ~4x faster than float32 on this CPU
   language: null           # null = auto-detect per utterance (needed for Hinglish)
-  beam_size: 3             # 1 = greedy = fastest; the accurate pass always uses 5
+  beam_size: 3             # the fast pass; 1 = greedy = fastest
   best_of: 3
   # More threads measured *slower* here (16 threads ~40% worse than 4).
   cpu_threads: 4
@@ -97,6 +116,11 @@ brain:
   # recovered offline. Garbled-but-recoverable Hinglish measured 70-77 here.
   rules_threshold: 70
   history_turns: 6         # conversation turns kept for context
+  # Start speaking the model's reply after its first sentence instead of
+  # waiting for the whole reply. Text only: once the model reaches for a tool
+  # it stops talking and the tool's own result is spoken, as before. Set to
+  # false to wait for whole replies again.
+  stream: true
 
 permissions:
   # Ask before running CONFIRM-tier skills (close app, delete a file).

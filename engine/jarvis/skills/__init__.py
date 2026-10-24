@@ -32,10 +32,15 @@ _MODULES = (
     "apps", "web", "system", "windows_mgr",
     "media", "volume", "display", "device",
     "files", "productivity", "messaging", "knowledge",
-    "social", "camera", "calls",
+    "social", "camera", "calls", "memory", "vision",
 )
 
 _loaded = False
+
+#: Modules that failed to import on the last `load_all()`, with the reason.
+#: Kept rather than only logged so `--doctor` can fail on it: a frozen build
+#: that quietly lost a module looks healthy everywhere else.
+failed: dict[str, str] = {}
 
 
 def load_all(force: bool = False) -> int:
@@ -44,11 +49,13 @@ def load_all(force: bool = False) -> int:
     if _loaded and not force:
         return len(registry.all())
 
+    failed.clear()
     for name in _MODULES:
         try:
             importlib.import_module(f".{name}", __package__)
         except Exception as exc:  # noqa: BLE001 - one bad module shouldn't
             # cost us every other capability
+            failed[name] = f"{type(exc).__name__}: {exc}"
             log.error("Skill module %r failed to load: %s: %s",
                       name, type(exc).__name__, exc)
 

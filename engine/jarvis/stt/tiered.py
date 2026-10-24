@@ -99,11 +99,39 @@ class TieredTranscriber(Transcriber):
         *,
         short_answer: bool = False,
         hint: str | None = None,
+        escalate: bool = True,
     ) -> Transcript:
+        """Fast pass, then — unless `escalate` is False — the second opinion.
+
+        `escalate=False` returns the fast pass alone, so the caller can decide
+        from what the words *mean* whether the slow pass is worth paying for:
+        a clear "haan" to a confirmation, or a command a rule recognised, gains
+        nothing from five more seconds of decoding. It then calls
+        `second_pass()` only when it does want one.
+        """
         first = self.fast.transcribe(
             audio, sample_rate, short_answer=short_answer, hint=hint
         )
+        if not escalate:
+            return first
+        return self.second_pass(audio, first, sample_rate,
+                                short_answer=short_answer, hint=hint)
 
+    def second_pass(
+        self,
+        audio: np.ndarray,
+        first: Transcript,
+        sample_rate: int = 16000,
+        *,
+        short_answer: bool = False,
+        hint: str | None = None,
+    ) -> Transcript:
+        """The accurate pass, decided exactly as `transcribe` decides it.
+
+        Split out so the decision can be deferred without changing it: called
+        after `transcribe(escalate=False)`, this returns what `transcribe`
+        alone would have returned.
+        """
         duration = np.asarray(audio).size / max(1, sample_rate)
         if duration < MIN_ESCALATE_SEC:
             return first

@@ -116,6 +116,39 @@ def trim(text: str) -> str:
     return cleaned
 
 
+def trim_stream(text: str, *, opening: bool = False) -> str:
+    """`trim`, for one sentence of a reply that is still arriving.
+
+    A streamed reply is never seen whole, so the whole-reply rules are applied
+    where they can be: the opening sentence loses its leading hedges and is
+    dropped if it only offers to help; any sentence that is nothing but filler
+    or a closing "anything else?" is dropped. One difference from `trim`: an
+    offer followed by an answer ("I'd be happy to help. The answer is…") loses
+    only the offer, where `trim` reads the whole reply as an offer and drops
+    it. Hindi is left alone, as there.
+    """
+    if not text or _is_devanagari(text):
+        return text
+    cleaned = text.strip()
+    if opening:
+        changed = True
+        while changed:
+            changed = False
+            for marker in _MARKERS:
+                if cleaned.lower().startswith(marker):
+                    cleaned = cleaned[len(marker):].lstrip()
+                    changed = True
+                    break
+        if cleaned.lower().startswith(_OFFERS):
+            return ""
+    cleaned = _TRAILING_OFFER.sub("", cleaned).strip()
+    if not cleaned or cleaned.lower().rstrip(".!?") in {e.rstrip(".!?") for e in _EMPTY}:
+        return ""
+    if opening and cleaned[0].islower() and not cleaned.startswith(("http", "www")):
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    return cleaned
+
+
 class Voice:
     """The register Jarvis speaks in.
 

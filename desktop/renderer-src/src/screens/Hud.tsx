@@ -7,9 +7,9 @@
  * identical from the outside, and all three are one sentence away from being
  * obvious.
  */
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { jarvis } from "../bridge";
-import { Badge, IconButton, Note, TitleBar } from "../components/ui";
+import { Badge, Button, IconButton, Note, TitleBar } from "../components/ui";
 import { Orb } from "../components/Orb";
 import { WindowControls } from "../components/WindowControls";
 import { useEngine, type Timing } from "../useEngine";
@@ -25,7 +25,7 @@ function stageBreakdown(timing: Timing): string {
   return parts.join("  -  ");
 }
 
-type Tab = "chat" | "skills" | "activity";
+type Tab = "chat" | "skills" | "activity" | "memory";
 
 const STATE_LABEL: Record<string, string> = {
   starting: "starting…",
@@ -119,6 +119,11 @@ export function Hud() {
           onClick={() => void jarvis.listen()}
         />
         <div className="state-label">{label}</div>
+        {engine.screenShare && (
+          <div className="screen-chip" role="status">
+            Jarvis is looking at {engine.screenShare}
+          </div>
+        )}
       </div>
 
       {mic && !mic.open && (
@@ -141,6 +146,7 @@ export function Hud() {
             ["chat", "Conversation"],
             ["skills", "Skills"],
             ["activity", "Activity"],
+            ["memory", "Memory"],
           ] as const
         ).map(([id, text]) => (
           <button
@@ -159,6 +165,7 @@ export function Hud() {
         {tab === "chat" && <Conversation engine={engine} />}
         {tab === "skills" && <Skills engine={engine} onPick={setDraft} />}
         {tab === "activity" && <Activity engine={engine} />}
+        {tab === "memory" && <Memory engine={engine} />}
       </main>
 
       <footer className="hud-foot">
@@ -244,6 +251,14 @@ function Conversation({ engine }: { engine: ReturnType<typeof useEngine> }) {
               </span>
             )}
             <ViaBadge via={turn.via} />
+            {turn.pending && engine.state === "confirming" && (
+              <div className="confirm-actions">
+                <Button onClick={() => engine.answerConfirmation(true)}>Yes</Button>
+                <Button variant="secondary" onClick={() => engine.answerConfirmation(false)}>
+                  No
+                </Button>
+              </div>
+            )}
           </div>
         </div>
       ))}
@@ -388,6 +403,143 @@ function Activity({ engine }: { engine: ReturnType<typeof useEngine> }) {
           </span>
         </div>
       ))}
+    </div>
+  );
+}
+
+interface Fact {
+  id: string;
+  text: string;
+  category: string;
+  created: number;
+}
+
+/**
+ * What the user asked Jarvis to remember — every fact visible and deletable.
+ * Works with the memory permission off too: switching it off stops new facts
+ * and stops sharing them, and must never strand the ones already kept.
+ */
+function Memory({ engine }: { engine: ReturnType<typeof useEngine> }) {
+  const [facts, setFacts] = useState<Fact[] | null>(null);
+  const [persistent, setPersistent] = useState(true);
+  const [error, setError] = useState("");
+  const [query, setQuery] = useState("");
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  const call = useCallback(
+    async (path: string, body?: unknown) => {
+      const info = engine.info;
+      if (!info) throw new Error("Not connected to the engine.");
+      const response = await fetch(`${info.url}${path}`, {
+        method: body === undefined ? "GET" : "POST",
+        headers: {
+          authorization: `Bearer ${info.token}`,
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!response.ok) throw new Error(String(data.error ?? `Engine said ${response.status}.`));
+      return data;
+    },
+    [engine.info],
+  );
+
+  const load = useCallback(() => {
+    call("/memory")
+      .then((data) => {
+        setFacts((data.facts as Fact[]) ?? []);
+        setPersistent(data.persistent !== false);
+        setError("");
+      })
+      .catch((err: Error) => {
+        setFacts([]);
+        setError(err.message);
+      });
+  }, [call]);
+
+  // Re-read whenever a turn lands, so "remember that…" said aloud shows up here.
+  useEffect(() => {
+    load();
+  }, [load, engine.turns.length]);
+
+  const remove = (id: string) => {
+    call("/memory/delete", { id })
+      .then(load)
+      .catch((err: Error) => setError(err.message));
+  };
+
+  const clearAll = () => {
+    call("/memory/clear", {})
+      .then(() => {
+        setConfirmClear(false);
+        load();
+      })
+      .catch((err: Error) => setError(err.message));
+  };
+
+  if (!facts) return <div className="empty">Loading…</div>;
+
+  const needle = query.trim().toLowerCase();
+  const shown = needle ? facts.filter((fact) => fact.text.toLowerCase().includes(needle)) : facts;
+
+  return (
+    <div className="memory">
+      {error && <Note kind="danger">{error}</Note>}
+      {!persistent && (
+        <Note kind="warn">
+          This PC can't store memory encrypted, so these last until Jarvis restarts.
+        </Note>
+      )}
+      {!facts.length && !error ? (
+        <div className="empty">
+          Nothing remembered yet. Say <b>“remember that…”</b> —
+          <br />
+          after turning on Memory under Permissions.
+        </div>
+      ) : (
+        <>
+          <input
+            className="text"
+            placeholder="Search what Jarvis remembers…"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+          <div className="facts">
+            {shown.map((fact) => (
+              <div className="fact" key={fact.id}>
+                <span className="text-col">
+                  {fact.text}
+                  <span className="when">
+                    {new Date(fact.created * 1000).toLocaleDateString()}
+                  </span>
+                </span>
+                <IconButton title="Forget this" onClick={() => remove(fact.id)}>
+                  ✕
+                </IconButton>
+              </div>
+            ))}
+            {!shown.length && <div className="empty">Nothing matches “{query}”.</div>}
+          </div>
+          <div className="forget-all">
+            {confirmClear ? (
+              <>
+                <span>Forget all {facts.length}? This can't be undone.</span>
+                <Button variant="danger" onClick={clearAll}>
+                  Forget everything
+                </Button>
+                <Button variant="secondary" onClick={() => setConfirmClear(false)}>
+                  Keep
+                </Button>
+              </>
+            ) : (
+              <Button variant="ghost" onClick={() => setConfirmClear(true)}>
+                Forget everything…
+              </Button>
+            )}
+          </div>
+        </>
+      )}
     </div>
   );
 }

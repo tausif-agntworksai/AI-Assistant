@@ -28,10 +28,10 @@ import re
 import time
 import urllib.parse
 
-from .. import messaging, store, winutil
+from .. import contacts, messaging, store, winutil
 from ..config import settings
 from ..permissions import Risk
-from .registry import fail, ok, skill
+from .registry import SkillContext, SkillResult, fail, ok, skill
 
 log = logging.getLogger(__name__)
 
@@ -165,6 +165,61 @@ def _await_focus(process: str, timeout: float) -> bool:
     return False
 
 
+def _prepare_send_message(args: dict, ctx: SkillContext) -> dict | SkillResult:
+    """Work out who and where before asking, so the question can name them.
+
+    The confirmation used to read back whatever name was spoken — "Send hi to
+    sana?" — and only then look the contact up. A fuzzy match onto the wrong
+    person was confirmed under the right-sounding name, and requests that
+    could never succeed (nobody by that name, no message at all, an empty
+    address book) were discovered only after the user had already said yes.
+    Everything here is a lookup; nothing opens until the user agrees.
+    """
+    target = str(args.get("to") or "").strip()
+    body = str(args.get("message") or "").strip()
+    if not target:
+        return fail("Who should I message?", "Kise message karun?")
+    if not body:
+        return fail(f"What should I say to {target}?", f"{target} ko kya bolna hai?")
+
+    chosen = messaging.resolve_app(str(args.get("app") or ""),
+                                   settings.messaging.default_app)
+
+    # A spoken number needs no address book; a name needs one to exist.
+    if not messaging.normalise_phone(target) and not contacts.entries():
+        return fail(
+            "I don't have any contacts yet. Import them from Settings, or say "
+            f"“save {target}’s number as” and the number.",
+            "Abhi koi contact save nahi hai. Settings se contacts import kar "
+            f"lijiye, ya “{target} ka number save karo” boliye.",
+            detail="no contacts",
+        )
+
+    who = messaging.resolve_recipient(target, chosen.address_kind)
+    if who.ambiguous:
+        names = " or ".join(who.ambiguous)
+        return fail(
+            f"I have more than one contact like that — did you mean {names}?",
+            f"Ek se zyada contact hain — {names} mein se kaun?",
+            detail="ambiguous contact",
+        )
+
+    prepared = dict(args, app=chosen.id, _app_label=chosen.label)
+    if who.found:
+        prepared["to"] = who.name or target
+        return prepared
+
+    if chosen.needs_number:
+        # The skill will open the app and search for the name rather than
+        # send anything, so that is what the question has to say.
+        missing = "an email address" if chosen.address_kind == "email" else "a number"
+        prepared["_prompt_en"] = (f"I don't have {missing} for {target}. Open "
+                                  f"{chosen.label} and search for them?")
+        prepared["_prompt_hi"] = (f"{target} ka number save nahi hai. "
+                                  f"{chosen.label} khol kar search karun?")
+    return prepared
+
+
 @skill(
     name="send_message",
     description=(
@@ -187,11 +242,13 @@ def _await_focus(process: str, timeout: float) -> bool:
         "message rahul on telegram",
         "papa ko message bhejo ki khana kha liya",
     ],
-    # The resolved contact name is interpolated here on purpose. It is the one
-    # chance the user gets to catch a fuzzy match onto the wrong person, and it
-    # happens before anything opens.
-    confirm_en="Send \u201c{message}\u201d to {to}?",
-    confirm_hi="{to} ko \u201c{message}\u201d bhej doon?",
+    # The resolved contact name and app are interpolated here on purpose \u2014
+    # `_prepare_send_message` fills them in before the question is asked. It
+    # is the one chance the user gets to catch a fuzzy match onto the wrong
+    # person, and it happens before anything opens.
+    confirm_en="Send \u201c{message}\u201d to {to} on {_app_label}?",
+    confirm_hi="{to} ko {_app_label} pe \u201c{message}\u201d bhej doon?",
+    prepare=_prepare_send_message,
 )
 def send_message(to: str, message: str = "", app: str = "") -> object:
     target = (to or "").strip()
@@ -243,8 +300,8 @@ def send_message(to: str, message: str = "", app: str = "") -> object:
                    else "a number")
         return fail(
             f"I don't have {missing} saved for {target}, so I've opened "
-            f"{chosen.label} for you. Say \u201csave {target}\u2019s number as\u201d "
-            "and the number to fix that.",
+            f"{chosen.label} for you. Import your contacts in Settings, or say "
+            f"\u201csave {target}\u2019s number as\u201d and the number.",
             f"{target} ka number save nahi hai, isliye {chosen.label} khol diya "
             f"hai. \u201c{target} ka number save karo\u201d bol kar number bata "
             "dijiye.",

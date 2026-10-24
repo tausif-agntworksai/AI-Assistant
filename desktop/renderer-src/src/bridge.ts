@@ -143,12 +143,26 @@ interface ConsentBridge {
   osStatus(kind: "microphone" | "camera"): Promise<string>;
 }
 
+export interface ContactsImportResult {
+  imported?: number;
+  total?: number;
+  cancelled?: boolean;
+  error?: string;
+}
+
+interface ContactsBridge {
+  importFile(): Promise<ContactsImportResult>;
+  importWindows(): Promise<ContactsImportResult>;
+  count(): Promise<{ total: number }>;
+}
+
 declare global {
   interface Window {
     jarvis: JarvisBridge;
     auth: AuthBridge;
     ai: AiBridge;
     consent: ConsentBridge;
+    contacts: ContactsBridge;
   }
 }
 
@@ -156,6 +170,7 @@ export const jarvis = window.jarvis;
 export const auth = window.auth;
 export const ai = window.ai;
 export const consent = window.consent;
+export const contacts = window.contacts;
 
 /**
  * Strips the wrapper Electron puts around an error thrown inside an IPC

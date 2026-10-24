@@ -29,6 +29,13 @@ export interface Turn {
   meta?: string;
   /** True when a re-decode replaced the words for this same utterance. */
   corrected?: boolean;
+  /** A confirmation still waiting for its answer — shown with Yes/No buttons. */
+  pending?: boolean;
+  /**
+   * Set on a reply the model streamed: its sentences arrive one by one under
+   * this id, and the final `reply` with the same id replaces them whole.
+   */
+  replyId?: string;
   /**
    * How this turn was resolved: "rule"/"example" offline, "llm" if a model was
    * asked, "local" for the engine's own canned words. Shown as a badge, so the
@@ -76,6 +83,8 @@ export function useEngine() {
   const [status, setStatus] = useState<EngineStatus>({});
   const [needsKey, setNeedsKey] = useState(false);
   const [timing, setTiming] = useState<Timing | null>(null);
+  /** The window a picture of which is on its way to the model, while it is. */
+  const [screenShare, setScreenShare] = useState<string | null>(null);
 
   const socket = useRef<WebSocket | null>(null);
   const retryTimer = useRef<number | undefined>(undefined);
@@ -182,13 +191,31 @@ export function useEngine() {
           void refreshStatus(info);
           break;
 
-        case "reply":
-          addTurn({
-            kind: "jarvis",
-            text: String(event.text ?? ""),
-            via: String(event.via ?? ""),
+        case "reply_delta":
+        case "reply": {
+          const text = String(event.text ?? "");
+          const replyId = event.reply_id ? String(event.reply_id) : "";
+          if (!replyId) {
+            addTurn({ kind: "jarvis", text, via: String(event.via ?? "") });
+            break;
+          }
+          // A streamed reply grows one bubble: each sentence is appended as it
+          // is released, and the final `reply` settles the bubble's text.
+          setTurns((prev) => {
+            const at = prev.findIndex((turn) => turn.replyId === replyId);
+            if (at < 0) {
+              const next = [
+                ...prev,
+                { id: nextId.current++, kind: "jarvis" as const, text, via: "llm", replyId },
+              ];
+              return next.length > MAX_TURNS ? next.slice(-MAX_TURNS) : next;
+            }
+            const turn = prev[at];
+            const grown = event.type === "reply" ? text : `${turn.text} ${text}`.trim();
+            return [...prev.slice(0, at), { ...turn, text: grown }, ...prev.slice(at + 1)];
           });
           break;
+        }
 
         case "action":
           addTurn({
@@ -199,15 +226,25 @@ export function useEngine() {
           break;
 
         case "confirm_request":
-          addTurn({ kind: "confirm", text: String(event.prompt ?? "") });
+          addTurn({ kind: "confirm", text: String(event.prompt ?? ""), pending: true });
           break;
 
         case "confirm_result":
+          // The question is settled, by voice or by click: retire its buttons.
+          setTurns((prev) =>
+            prev.map((turn) => (turn.pending ? { ...turn, pending: false } : turn))
+          );
           addTurn({ kind: "confirm", text: event.approved ? "Approved." : "Cancelled." });
           break;
 
         case "needs_key":
           setNeedsKey(true);
+          break;
+
+        case "screen_share":
+          // Shown for exactly as long as the request runs — the user should
+          // never have to wonder whether their screen is being looked at.
+          setScreenShare(event.active ? String(event.target ?? "your screen") : null);
           break;
 
         case "error":
@@ -301,6 +338,18 @@ export function useEngine() {
     if (info) void refreshStatus(info);
   }, [info, refreshStatus]);
 
+  /**
+   * Answers the open confirmation with a click. A typed command used to be
+   * confirmable only out loud, which with the microphone closed meant every
+   * gated command was refused.
+   */
+  const answerConfirmation = useCallback((approved: boolean) => {
+    const ws = socket.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "confirm_answer", approved }));
+    }
+  }, []);
+
   return {
     info,
     connected,
@@ -311,9 +360,11 @@ export function useEngine() {
     status,
     needsKey,
     timing,
+    screenShare,
     clearNeedsKey: useCallback(() => setNeedsKey(false), []),
     send,
     refresh,
+    answerConfirmation,
   };
 }
 

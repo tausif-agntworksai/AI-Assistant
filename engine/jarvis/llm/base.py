@@ -100,6 +100,20 @@ class Completion:
     refused: bool = False
 
 
+def image_block(data: bytes, media_type: str) -> dict[str, Any]:
+    """A picture inside a message, in the one shape every adapter translates from.
+
+    Anthropic's own shape, for the same reason the tool schemas are: one form
+    at the centre, each adapter converting on the way out (OpenAI wants a data
+    URL, Gemini `inline_data`). Message content is then a list of these and
+    `{"type": "text", "text": ...}` blocks instead of a string.
+    """
+    import base64
+
+    return {"type": "image", "source": {"type": "base64", "media_type": media_type,
+                                        "data": base64.b64encode(data).decode("ascii")}}
+
+
 @dataclass(frozen=True)
 class Provider:
     id: str
@@ -117,6 +131,11 @@ class Provider:
     #: Models we know about even before a key is entered, so the settings
     #: screen has something to show while the list loads (or if it fails).
     known_models: tuple[ModelInfo, ...] = ()
+    #: The same turn, streamed: `complete`'s arguments plus `on_event` (a
+    #: callback receiving `streaming.StreamEvent`s as text arrives or a tool
+    #: call begins) and `cancel` (a `CancelToken` that closes the connection).
+    #: Returns the same `Completion`. None for a provider that can't stream.
+    stream: Callable[..., Completion] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -153,6 +172,15 @@ _QUOTA_TEXT = re.compile(
     r"quota|insufficient[ _-]?(quota|balance|credit)|billing|resource[ _-]?exhausted",
     re.IGNORECASE,
 )
+# How each provider says "this model can't take pictures". Checked first: the
+# fix is a different model, and the generic 400 text would blame the key.
+_NO_IMAGES_TEXT = re.compile(
+    r"image_url is only supported|image input is not supported|"
+    r"does(?:n't| not) support (?:image|vision)|unknown variant\W+image_url|"
+    r"vision is not supported|content must be a string|images? (?:are|is) not supported",
+    re.IGNORECASE,
+)
+_NO_IMAGES = "That model can't look at pictures — pick a vision-capable model in Settings."
 
 
 # Providers often name the replacement in the rejection itself — Google says
@@ -182,6 +210,8 @@ def classify(status: int | None, raw: str) -> tuple[ErrorKind, str]:
 
     text = redact(raw or "")
 
+    if _NO_IMAGES_TEXT.search(text):
+        return "model", _NO_IMAGES
     if _NO_MODEL_TEXT.search(text):
         hint = suggested_model(text)
         return "model", (

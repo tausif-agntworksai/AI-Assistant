@@ -89,9 +89,9 @@ class TurnTimer:
     def total(self) -> float:
         return time.perf_counter() - self.started
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self, ended_ago: float = 0.0) -> dict[str, Any]:
         return {
-            "total_ms": round(self.total * 1000),
+            "total_ms": round(max(0.0, self.total - ended_ago) * 1000),
             "stages_ms": {
                 name: round(self.stages[name] * 1000)
                 for name in STAGES
@@ -100,16 +100,21 @@ class TurnTimer:
             **self.facts,
         }
 
-    def done(self, publish: bool = True) -> dict[str, Any]:
-        """Log the turn, and put it on the bus for the HUD."""
-        summary = self.summary()
+    def done(self, publish: bool = True, *, ended_ago: float = 0.0) -> dict[str, Any]:
+        """Log the turn, and put it on the bus for the HUD.
+
+        `ended_ago`: the turn really ended that many seconds before this call.
+        A streamed reply is audible while the model is still writing, so by
+        the time the turn can be logged its first sound is already in the past.
+        """
+        summary = self.summary(ended_ago)
         parts = " ".join(
             f"{name} {self.stages[name]:.2f}" for name in STAGES if name in self.stages
         )
         # Anything the caller noted, so "which path did this take" sits beside
         # "how long did it take" rather than in a different log line.
         extra = " ".join(f"{k}={v}" for k, v in self.facts.items() if v != "")
-        log.info("turn %.2fs  %s  %s", self.total, parts, extra)
+        log.info("turn %.2fs  %s  %s", max(0.0, self.total - ended_ago), parts, extra)
 
         if publish:
             from .bus import Event, bus

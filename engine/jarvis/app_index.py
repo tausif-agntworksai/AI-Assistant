@@ -1,9 +1,11 @@
 """Index of launchable applications.
 
 Whether "chrome kholo" feels like magic or like a toy comes down to this file.
-Four sources are merged, because no single one is complete:
+Six sources are merged, because no single one is complete:
 
   * Start Menu shortcuts  - most desktop programs
+  * Desktop shortcuts     - installers that skip the Start Menu, portable apps
+  * Install directories   - a shallow last-resort scan of Program Files
   * Get-StartApps         - Store/UWP apps (WhatsApp, Spotify, Settings), which
                             have no .exe path and must be launched by AUMID
   * App Paths registry    - things registered for `Run` but not pinned

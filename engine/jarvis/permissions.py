@@ -80,6 +80,14 @@ class Capability(str, enum.Enum):
     #: Windows stops asking.
     ADMIN = "administrator"
     MESSAGING = "messaging"            # WhatsApp and email drafts
+    #: Facts the user asked to be remembered, and sharing the relevant ones
+    #: with the language model. Its own switch, off by default: remembering
+    #: is a different promise from answering.
+    MEMORY = "memory"
+    #: Sending a picture of a window to the language model. Not SCREEN: that
+    #: one (on by default) saves screenshots locally, and stretching it to
+    #: "send my screen to a cloud model" would be consent nobody gave.
+    SCREEN_VISION = "screen_vision"
 
     @property
     def label(self) -> str:
@@ -105,7 +113,10 @@ _CAPABILITY_LABELS: dict[Capability, tuple[str, str]] = {
     Capability.DEVICE_STATUS: ("device readings", "डिवाइस की जानकारी"),
     Capability.SHELL: ("running system commands", "सिस्टम कमांड चलाना"),
     Capability.NETWORK: ("the internet", "इंटरनेट"),
+    Capability.ADMIN: ("administrator actions", "एडमिनिस्ट्रेटर एक्शन"),
     Capability.MESSAGING: ("messaging apps", "मैसेजिंग ऐप्स"),
+    Capability.MEMORY: ("memory", "याद रखने"),
+    Capability.SCREEN_VISION: ("screen vision", "स्क्रीन देखने"),
 }
 
 
@@ -121,6 +132,7 @@ _CATEGORY_CAPABILITY: dict[str, Capability] = {
     "device": Capability.DEVICE_STATUS,
     "files": Capability.FILES,
     "knowledge": Capability.NETWORK,
+    "memory": Capability.MEMORY,
     "messaging": Capability.MESSAGING,
     "camera": Capability.CAMERA,
     "calls": Capability.WINDOWS,
@@ -144,6 +156,7 @@ _SKILL_CAPABILITY: dict[str, Capability] = {
     "open_url": Capability.NETWORK,
     "web_search": Capability.NETWORK,
     "youtube_search": Capability.NETWORK,
+    "look_at_screen": Capability.SCREEN_VISION,
     # Productivity is local-only (timers, notes, reminders) — nothing to grant.
 }
 
@@ -175,6 +188,11 @@ class ConsentStore:
     as "not asked", which allows everything. Typing `python -m jarvis` is its
     own consent; silently refusing to work for someone who launched it by hand
     would be a puzzle, not a safeguard.
+
+    Launched by the desktop app, "not asked" means the opposite: the permission
+    screen is on display and nobody has answered it yet, so nothing is allowed
+    until the app posts the answer. Treating that the same as the command line
+    opened the microphone while the screen was still asking about it.
     """
 
     FILE = "consent.json"
@@ -239,7 +257,9 @@ class ConsentStore:
         if capability is None:
             return True
         if not self._asked:
-            return True  # never asked → command-line use, see the class docstring
+            # Never asked: command-line use allows everything, an app launch
+            # allows nothing yet. See the class docstring.
+            return not _launched_by_app()
         return self._granted.get(capability.value, False)
 
     def snapshot(self) -> dict[str, Any]:
@@ -247,6 +267,18 @@ class ConsentStore:
             "asked": self._asked,
             "granted": {c.value: self.allows(c) for c in Capability},
         }
+
+
+def _launched_by_app() -> bool:
+    """Whether the desktop app started this engine.
+
+    The app is the only launcher that requires a signed-in session, so the
+    same switch answers both questions. Imported lazily: `config` reads
+    `config.yaml`, and this module must stay importable without it.
+    """
+    from .config import settings
+
+    return settings.security.session_required
 
 
 consent = ConsentStore()

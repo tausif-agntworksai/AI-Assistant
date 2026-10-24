@@ -305,3 +305,113 @@ def test_an_empty_message_is_refused_before_anything_opens(contacts):
     contacts([{"name": "Sana", "phone": "919000000001"}])
     result = send_message("sana", "")
     assert not result.ok and "what should i say" in result.text("en").lower()
+
+
+# --- what the confirmation says ---------------------------------------------
+#
+# Through the registry, because that is where the question is asked. Every one
+# of these declines the confirmation, so nothing is ever opened or sent.
+
+
+@pytest.fixture
+def ask(monkeypatch):
+    """Run `send_message` as the assistant would, recording the question."""
+    from jarvis.permissions import consent, gate
+    from jarvis.skills.registry import SkillContext, registry
+
+    asked: list[str] = []
+    opened: list[str] = []
+    monkeypatch.setattr(consent, "allows", lambda capability: True)
+    monkeypatch.setattr("jarvis.skills.messaging.winutil.shell_open",
+                        lambda target: (opened.append(target), True)[1])
+    previous = gate._confirmer
+    gate.set_confirmer(lambda en, hi, risk: (asked.append(en), False)[1])
+
+    def run(**args):
+        return registry.execute("send_message", args, SkillContext(source="text"))
+
+    run.asked, run.opened = asked, opened
+    yield run
+    gate.set_confirmer(previous)
+
+
+def test_the_question_names_the_contact_it_found_and_the_app(contacts, ask):
+    """"Send hi to sana?" let a fuzzy match onto the wrong person slip through."""
+    contacts([{"name": "Sana Ahmed", "phone": "919000000001"},
+              {"name": "Rajesh Kumar", "phone": "919000000002"}])
+    result = ask(to="sana", message="hi")
+    assert len(ask.asked) == 1
+    assert "Sana Ahmed" in ask.asked[0] and "WhatsApp" in ask.asked[0]
+    assert not result.ok and ask.opened == []
+
+
+def test_a_tie_is_settled_before_anything_is_asked(contacts, ask):
+    contacts([{"name": "Sana", "phone": "919000000001"},
+              {"name": "Sanaya", "phone": "919000000002"}])
+    result = ask(to="sanaa", message="hi")
+    assert ask.asked == [], "a confirmation for an unknown person is meaningless"
+    assert not result.ok and "did you mean" in result.text("en").lower()
+
+
+def test_an_empty_address_book_is_refused_before_anything_is_asked(contacts, ask):
+    """Every real attempt in the audit log failed this way — after the yes."""
+    contacts([])
+    result = ask(to="sana", message="hi")
+    assert ask.asked == []
+    assert not result.ok and "import" in result.text("en").lower()
+
+
+def test_an_empty_message_is_refused_before_anything_is_asked(contacts, ask):
+    contacts([{"name": "Sana", "phone": "919000000001"}])
+    result = ask(to="sana", message="")
+    assert ask.asked == [] and not result.ok
+
+
+def test_a_spoken_number_needs_no_address_book(contacts, ask):
+    contacts([])
+    ask(to="9876543210", message="hi")
+    assert len(ask.asked) == 1 and "9876543210" in ask.asked[0]
+
+
+def test_an_unknown_name_is_asked_about_as_a_search_not_a_send(contacts, ask):
+    """That branch opens the app and searches, so the question must say so."""
+    contacts([{"name": "Rajesh Kumar", "phone": "919000000002"}])
+    ask(to="priyanka", message="hi")
+    assert len(ask.asked) == 1
+    assert "search" in ask.asked[0].lower() and not ask.asked[0].startswith("Send")
+
+
+def test_the_resolved_name_finds_the_same_contact_again(contacts):
+    """The skill re-resolves what the question named; it must land on the same
+    person, or the confirmation would be about someone else."""
+    contacts([{"name": "Sana Ahmed", "phone": "919000000001"},
+              {"name": "Rajesh Kumar", "phone": "919000000002"}])
+    assert messaging.resolve_recipient("Sana Ahmed").phone == "919000000001"
+
+
+def test_prompt_only_keys_never_reach_the_skill_or_the_audit(contacts, monkeypatch):
+    from jarvis.permissions import consent, gate
+    from jarvis.skills import messaging as skill
+    from jarvis.skills.registry import SkillContext, registry
+
+    contacts([{"name": "Sana Ahmed", "phone": "919000000001"}])
+    monkeypatch.setattr(consent, "allows", lambda capability: True)
+    monkeypatch.setattr(skill.winutil, "shell_open", lambda target: True)
+    monkeypatch.setattr(skill, "_await_focus", lambda process, timeout: False)
+    import sys
+
+    # `jarvis.skills.registry` the attribute is the registry *instance*; the
+    # module that calls `audit` has to be fetched from sys.modules.
+    registry_module = sys.modules["jarvis.skills.registry"]
+    audited: list[dict] = []
+    monkeypatch.setattr(registry_module, "audit",
+                        lambda action, **kw: audited.append(kw.get("args") or {}))
+    previous = gate._confirmer
+    gate.set_confirmer(lambda en, hi, risk: True)
+    try:
+        result = registry.execute("send_message", {"to": "sana", "message": "hi"},
+                                  SkillContext(source="text"))
+    finally:
+        gate.set_confirmer(previous)
+    assert result.data.get("contact") == "Sana Ahmed"
+    assert all(not key.startswith("_") for args in audited for key in args)

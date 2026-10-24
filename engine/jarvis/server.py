@@ -121,6 +121,26 @@ class SpeechConfig(BaseModel):
     api_key: str | None = Field(default=None, max_length=512)
 
 
+class ContactsImport(BaseModel):
+    """Request body for POST /contacts/import — a file the user picked, or the
+    Windows address book. The desktop app opens the file dialog; only the path
+    crosses the wire, and the engine reads the file itself."""
+
+    path: str = Field(default="", max_length=1024)
+    windows: bool = False
+
+
+#: What the import accepts. Checked here as well as by the dialog's filter,
+#: because this endpoint reads whatever path it is handed.
+CONTACT_FILE_TYPES = frozenset({".csv", ".vcf"})
+
+
+class MemoryDelete(BaseModel):
+    """Request body for POST /memory/delete — one remembered fact, by id."""
+
+    id: str = Field(max_length=64)
+
+
 def create_app(orchestrator):  # noqa: ANN001 - avoids a circular import
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -253,7 +273,11 @@ def create_app(orchestrator):  # noqa: ANN001 - avoids a circular import
 
     @app.post("/session/lock")
     async def lock() -> dict[str, Any]:
+        from .memory import memory
+
         session.lock("desktop app signed out")
+        # The decrypted facts leave memory with the person they belong to.
+        memory.drop_cache()
         await asyncio.to_thread(orchestrator.pause)
         return session.snapshot()
 
@@ -351,6 +375,82 @@ def create_app(orchestrator):  # noqa: ANN001 - avoids a circular import
             return JSONResponse({"error": str(exc)}, status_code=400)
         return speech.snapshot()
 
+    # -- contacts -----------------------------------------------------------
+    #
+    # Every real "message <name>" in the audit log failed against an empty
+    # address book, because importing one was a command-line flag. These put
+    # it behind a button. Personal data, so refused while locked.
+
+    @app.post("/contacts/import")
+    async def import_contacts(payload: ContactsImport) -> Any:
+        from pathlib import Path
+
+        from . import contacts
+
+        if locked():
+            return locked_response()
+        if payload.windows:
+            count = await asyncio.to_thread(
+                contacts.import_windows_people, Path.home() / "Contacts"
+            )
+        else:
+            source = Path(payload.path)
+            if source.suffix.lower() not in CONTACT_FILE_TYPES or not source.is_file():
+                return JSONResponse(
+                    {"error": "Choose a .csv or .vcf contacts export."}, status_code=400
+                )
+            try:
+                count = await asyncio.to_thread(contacts.import_file, source)
+            except OSError:
+                return JSONResponse(
+                    {"error": f"Couldn't read {source.name}."}, status_code=400
+                )
+        return {"imported": count, "total": len(contacts.entries())}
+
+    @app.get("/contacts/count")
+    async def contacts_count() -> Any:
+        from . import contacts
+
+        if locked():
+            return locked_response()
+        return {"total": len(contacts.entries())}
+
+    # -- memory -------------------------------------------------------------
+    #
+    # What the user asked Jarvis to remember, for the HUD's Memory tab. Read
+    # and deleted here even with the memory permission off: switching it off
+    # stops new facts and stops sharing them, and must never strand the ones
+    # already kept where the user can no longer reach them. POST for deletes,
+    # so the CORS method list stays as it is.
+
+    @app.get("/memory")
+    async def list_memory() -> Any:
+        from .memory import memory
+
+        if locked():
+            return locked_response()
+        facts = await asyncio.to_thread(memory.all)
+        return {"facts": [fact.as_dict() for fact in facts], "persistent": memory.persistent}
+
+    @app.post("/memory/delete")
+    async def delete_memory(payload: MemoryDelete) -> Any:
+        from .memory import memory
+
+        if locked():
+            return locked_response()
+        removed = await asyncio.to_thread(memory.delete, payload.id)
+        if not removed:
+            return JSONResponse({"error": "That fact is already gone."}, status_code=404)
+        return {"ok": True}
+
+    @app.post("/memory/clear")
+    async def clear_memory() -> Any:
+        from .memory import memory
+
+        if locked():
+            return locked_response()
+        return {"cleared": await asyncio.to_thread(memory.clear)}
+
     # -- commands -----------------------------------------------------------
 
     @app.post("/command")
@@ -367,14 +467,13 @@ def create_app(orchestrator):  # noqa: ANN001 - avoids a circular import
             )
 
         # Skills block on Win32 calls and the network, so keep them off the loop.
+        # The orchestrator says the reply itself (in the background), because a
+        # streamed reply is already being said by the time it returns — speaking
+        # the returned text here as well read every model answer out twice.
         reply = await asyncio.to_thread(
             orchestrator.handle_text, payload.text, payload.language,
-            "hud", payload.dry_run,
+            "hud", payload.dry_run, speak=not payload.dry_run,
         )
-        if reply and not payload.dry_run:
-            asyncio.create_task(asyncio.to_thread(
-                orchestrator.speak, reply, orchestrator.last_language
-            ))
         return {"reply": reply}
 
     @app.post("/listen")
@@ -409,27 +508,35 @@ def create_app(orchestrator):  # noqa: ANN001 - avoids a circular import
                 await ws.send_json(event)
 
         pump = asyncio.create_task(pump_events())
+        # Commands run as tasks rather than inline: a command waiting on its
+        # confirmation would otherwise stop this loop reading the very
+        # `confirm_answer` that settles it. Held here so they aren't collected.
+        running: set[asyncio.Task] = set()
+
+        async def run_command(text: str, language: str) -> None:
+            await asyncio.to_thread(orchestrator.handle_text, text, language, "hud",
+                                    speak=True)
+
         try:
             while True:
                 message = await ws.receive_json()
                 kind = message.get("type")
-                if kind in ("command", "listen") and locked():
+                if kind in ("command", "listen", "confirm_answer") and locked():
                     await ws.send_json({"type": "error", "message":
                                         "Sign in to Jarvis before giving it commands."})
                     continue
                 if kind == "command":
-                    reply = await asyncio.to_thread(
-                        orchestrator.handle_text, str(message.get("text", ""))[:4000],
-                        message.get("language", "en"), "hud",
-                    )
-                    if reply:
-                        asyncio.create_task(asyncio.to_thread(
-                            orchestrator.speak, reply, orchestrator.last_language
-                        ))
+                    task = asyncio.create_task(run_command(
+                        str(message.get("text", ""))[:4000], message.get("language", "en"),
+                    ))
+                    running.add(task)
+                    task.add_done_callback(running.discard)
+                elif kind == "confirm_answer":
+                    orchestrator.answer_confirmation(bool(message.get("approved")))
                 elif kind == "listen":
                     orchestrator.trigger_listen()
                 elif kind == "stop_speaking":
-                    orchestrator.speaker and orchestrator.speaker.stop()
+                    orchestrator.stop_speaking()
         except WebSocketDisconnect:
             log.info("HUD disconnected")
         except Exception as exc:  # noqa: BLE001

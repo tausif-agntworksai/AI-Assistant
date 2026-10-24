@@ -122,6 +122,24 @@ contextBridge.exposeInMainWorld("ai", {
   forget: () => ipcRenderer.invoke("ai:forget"),
 });
 
+export interface ContactsImportResult {
+  imported?: number;
+  total?: number;
+  cancelled?: boolean;
+  error?: string;
+}
+
+/**
+ * Importing an address book. The file dialog and the file itself stay in the
+ * main process and the engine; the page only learns how many contacts landed.
+ */
+contextBridge.exposeInMainWorld("contacts", {
+  importFile: (): Promise<ContactsImportResult> => ipcRenderer.invoke("contacts:importFile"),
+  importWindows: (): Promise<ContactsImportResult> =>
+    ipcRenderer.invoke("contacts:importWindows"),
+  count: (): Promise<{ total: number }> => ipcRenderer.invoke("contacts:count"),
+});
+
 contextBridge.exposeInMainWorld("consent", {
   list: () => ipcRenderer.invoke("consent:list"),
   save: (granted: Record<string, boolean>) => ipcRenderer.invoke("consent:save", granted),

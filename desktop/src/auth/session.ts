@@ -1,11 +1,12 @@
 /**
  * Who is signed in, whether they may use the assistant, and keeping it true.
  *
- * The gate is the same one the AI Calculator enforces, in the same order:
+ * The gate, in order — accounts are self-serve, so there is no approval step:
  *
- *     signed in → verified email → admin approval → [authenticator] → ready
+ *     signed in → verified email → authenticator (TOTP) → ready
  *
- * What is different is what "ready" buys. In the calculator it unlocks a page.
+ * What is different from the AI Calculator is what "ready" buys. In the
+ * calculator it unlocks a page.
  * Here it unlocks the microphone: the engine boots with its listening loop shut
  * and only opens it once `unlock` reaches it (see `engine/jarvis/security.py`).
  * A sign-in screen you can't get past but that leaves the machine listening

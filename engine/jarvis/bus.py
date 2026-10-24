@@ -52,6 +52,14 @@ class Event(str, Enum):
     #: opens settings on this rather than making the user work out why a
     #: question went unanswered.
     NEEDS_KEY = "needs_key"
+    #: One sentence of a reply the model is still writing, released as soon
+    #: as it is complete. The `reply` that follows, with the same `reply_id`,
+    #: carries the whole of it.
+    REPLY_DELTA = "reply_delta"
+    #: A picture of the screen is on its way to the model: `active` while the
+    #: request runs, with the window's title as `target`. The HUD shows it as
+    #: a red chip for exactly that long — never continuous, never silent.
+    SCREEN_SHARE = "screen_share"
 
 
 class EventBus:
@@ -87,8 +95,10 @@ class EventBus:
         payload = {"type": event.value, "ts": time.time(), **data}
 
         # The waveform level fires ~30x/second — keeping it out of history
-        # stops it from evicting everything else.
-        if event is not Event.LEVEL:
+        # stops it from evicting everything else. Reply deltas stay out too:
+        # the final `reply` repeats them whole, which is all a HUD that
+        # connects later needs.
+        if event not in (Event.LEVEL, Event.REPLY_DELTA):
             self._history.append(payload)
 
         loop = self._loop

@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import enum
 import logging
+import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -196,6 +198,9 @@ class SpeechSegmenter:
         patience_silence_ms: int | None = None,
         settled_speech_ms: int = 500,
         pause_probe_ms: int = 250,
+        turn_detector: Any = None,
+        turn_probe_ms: int = 200,
+        turn_threshold: float = 0.5,
     ) -> None:
         self.vad = vad
         self.sample_rate = sample_rate
@@ -216,6 +221,12 @@ class SpeechSegmenter:
         # speaking: a pause this long is exactly when a speculative decode
         # would be started, and resuming is what makes it wasted.
         self.pause_probe_frames = max(1, int(pause_probe_ms / self.frame_ms))
+        # The semantic end-of-turn check (audio/turn.py), consulted once per
+        # pause when it reaches `turn_probe_ms`. It can only end a turn sooner
+        # than the silence window would; "still talking" changes nothing.
+        self.turn_detector = turn_detector
+        self.turn_probe_frames = max(1, int(turn_probe_ms / self.frame_ms))
+        self.turn_threshold = turn_threshold
         self.reset()
 
     @property
@@ -237,6 +248,30 @@ class SpeechSegmenter:
         self.peak_level = 0.0
         self.long_pauses = 0
         self.longest_pause_frames = 0
+        #: What ended the utterance: "turn" (the detector), "silence" or
+        #: "timeout". Empty while it is still going.
+        self.ended_by = ""
+        #: The detector's last answer and what it cost, for the turn's timing.
+        self.turn_probability: float | None = None
+        self.turn_ms = 0.0
+
+    def _turn_is_complete(self) -> bool:
+        """Ask the detector whether the pause just reached is the end.
+
+        A detector that raises is dropped for the rest of this utterance — the
+        silence window still applies, so a broken model costs nothing.
+        """
+        started = time.perf_counter()
+        try:
+            probability = float(self.turn_detector.probability(self.audio))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Turn detector failed (%s) — the silence window decides", exc)
+            self.turn_detector = None
+            return False
+        finally:
+            self.turn_ms = (time.perf_counter() - started) * 1000.0
+        self.turn_probability = probability
+        return probability > self.turn_threshold
 
     def push(self, frame: np.ndarray) -> SegmentResult:
         self._chunks.append(frame)
@@ -266,11 +301,23 @@ class SpeechSegmenter:
             return SegmentResult.WAITING
 
         if self._total_frames >= self.max_frames:
+            self.ended_by = "timeout"
             return SegmentResult.TIMEOUT
+
+        # Once per pause, at the probe length — and only when that is sooner
+        # than the silence window would end the turn anyway.
+        if (self.turn_detector is not None
+                and self._silence_run == self.turn_probe_frames
+                and self._silence_run < self.required_silence
+                and self._speech_frames >= self.min_speech_frames
+                and self._turn_is_complete()):
+            self.ended_by = "turn"
+            return SegmentResult.COMPLETE
 
         if self._silence_run >= self.required_silence:
             if self._speech_frames < self.min_speech_frames:
                 return SegmentResult.TOO_SHORT
+            self.ended_by = "silence"
             return SegmentResult.COMPLETE
 
         return SegmentResult.SPEAKING
@@ -299,7 +346,14 @@ class SpeechSegmenter:
     @property
     def endpoint_ms(self) -> float:
         """How much trailing silence this utterance had to produce to end."""
+        if self.ended_by == "turn":
+            return self.turn_probe_frames * self.frame_ms
         return self.required_silence * self.frame_ms
+
+    @property
+    def trailing_silence_ms(self) -> float:
+        """Silence at the end of the buffer right now."""
+        return self._silence_run * self.frame_ms
 
     @property
     def duration_sec(self) -> float:
@@ -309,3 +363,32 @@ class SpeechSegmenter:
     def speech_ms(self) -> float:
         """How much of the buffer the detector scored as speech."""
         return self._speech_frames * self.frame_ms
+
+
+def segmenter_from_config(
+    vad: VadBackend,
+    vad_cfg: Any,
+    sample_rate: int = 16000,
+    *,
+    turn_detector: Any = None,
+    no_speech_timeout_sec: float | None = None,
+) -> SpeechSegmenter:
+    """The segmenter the live assistant uses, built from `settings.vad`.
+
+    Shared by the orchestrator and `--eval`, so a measurement replays exactly
+    the endpointing that runs live rather than a copy that has drifted.
+    """
+    return SpeechSegmenter(
+        vad,
+        sample_rate=sample_rate,
+        threshold=vad_cfg.threshold,
+        silence_ms=vad_cfg.silence_ms,
+        min_speech_ms=vad_cfg.min_speech_ms,
+        max_utterance_sec=vad_cfg.max_utterance_sec,
+        patience_silence_ms=vad_cfg.patience_silence_ms,
+        no_speech_timeout_sec=(vad_cfg.no_speech_timeout_sec
+                               if no_speech_timeout_sec is None else no_speech_timeout_sec),
+        turn_detector=turn_detector,
+        turn_probe_ms=vad_cfg.turn_probe_ms,
+        turn_threshold=vad_cfg.turn_threshold,
+    )

@@ -86,6 +86,34 @@ def build_parser() -> argparse.ArgumentParser:
                       help="with --tune-wake-word, write the recommendation to "
                            "config.yaml instead of only printing it")
 
+    ev = p.add_argument_group(
+        "evaluation",
+        "Judge a change to hearing by whether the right skill ran, on your own "
+        "voice and on the log of real use.")
+    ev.add_argument("--eval-phrases", metavar="FILE", nargs="?", const="",
+                    help="write every skill's example phrases, with the skill "
+                         "each should reach (default: <data>/eval/phrases.tsv)")
+    ev.add_argument("--record-eval", metavar="DIR", nargs="?", const="",
+                    help="say each phrase once and keep what the live segmenter "
+                         "heard (default: <data>/eval); resumable")
+    ev.add_argument("--phrases", metavar="FILE",
+                    help="with --record-eval: read the phrases from this file")
+    ev.add_argument("--limit", metavar="N", type=int,
+                    help="with --record-eval: stop after N phrases")
+    ev.add_argument("--eval", metavar="DIR", nargs="?", const="", dest="eval_dir",
+                    help="replay recordings through endpointing, recognition and "
+                         "routing, and score them (default: <data>/eval)")
+    ev.add_argument("--stt-policy", default="route-gated",
+                    choices=("today", "route-gated", "greedy", "small-only"),
+                    help="with --eval: how the second recognition pass is decided")
+    ev.add_argument("--turn-detector", default="none", choices=("none", "smart_turn"),
+                    help="with --eval: the end-of-turn check to replay")
+    ev.add_argument("--compare", action="store_true",
+                    help="with --eval: run every recognition policy and compare")
+    ev.add_argument("--log-stats", metavar="FILE", nargs="*",
+                    help="per-stage timings and second-pass rates from the engine "
+                         "log of real use (default: the engine's own logs)")
+
     return p
 
 
@@ -410,15 +438,26 @@ def cmd_doctor() -> int:
          f"cached ({settings.stt.model})" if whisper_dir.exists()
          else f"will download {settings.stt.model} (~150 MB) on first run")
     if settings.stt.escalate and settings.stt.accurate_model:
-        line(ok, "whisper (accurate pass)",
-             f"{settings.stt.accurate_model}, used below "
-             f"{settings.stt.min_confidence:.2f} confidence")
+        when = ("unless the fast pass already settled the command"
+                if settings.stt.escalation == "route"
+                else f"below {settings.stt.min_confidence:.2f} confidence")
+        line(ok, "whisper (accurate pass)", f"{settings.stt.accurate_model}, used {when}")
     else:
         line(warn, "whisper (accurate pass)",
              "off — unclear speech won't get a second opinion")
     silero = paths.MODELS_DIR / "silero_vad.onnx"
     line(ok if silero.exists() else warn, "silero vad",
          "cached" if silero.exists() else "will download (~2 MB) on first run")
+    try:
+        from .audio.turn import model_status
+
+        if settings.vad.turn_detector == "smart_turn":
+            status = model_status()
+            line(ok if status == "cached" else warn, "smart turn", status)
+        else:
+            line(ok, "smart turn", "off — the silence window decides when you've finished")
+    except Exception as exc:  # noqa: BLE001
+        line(warn, "smart turn", f"unavailable: {exc}")
     try:
         import openwakeword
 
@@ -431,6 +470,7 @@ def cmd_doctor() -> int:
 
     print("\nSkills")
     try:
+        from .skills import failed as failed_modules
         from .skills import load_all, registry
 
         count = load_all()
@@ -440,6 +480,11 @@ def cmd_doctor() -> int:
         line(ok, "registered", f"{count} skills "
              f"({by_risk.get('safe', 0)} safe, {by_risk.get('confirm', 0)} confirm, "
              f"{by_risk.get('critical', 0)} critical)")
+        # A module that failed to import takes its skills with it and nothing
+        # else notices — in a frozen build that is a missing hidden import.
+        for module, reason in sorted(failed_modules.items()):
+            line(fail, f"skills.{module}", reason)
+            problems += 1
     except Exception as exc:  # noqa: BLE001
         line(fail, "skill registry", str(exc))
         problems += 1
@@ -516,6 +561,71 @@ def cmd_doctor() -> int:
         print(f"{problems} problem(s) found. Run:  pip install -r requirements.txt\n")
         return 1
     print("All required components present.\n")
+    return 0
+
+
+# --- evaluation ------------------------------------------------------------
+
+
+def cmd_eval_phrases(target: str) -> int:
+    from .evaluate import DEFAULT_DIR, write_phrases
+
+    path = Path(target) if target else DEFAULT_DIR / "phrases.tsv"
+    count = write_phrases(path)
+    print(f"  Wrote {count} phrases to {path}")
+    return 0
+
+
+def cmd_record_eval(target: str, phrase_file: str | None, limit: int | None) -> int:
+    from .evaluate import DEFAULT_DIR, record
+
+    directory = Path(target) if target else DEFAULT_DIR
+    try:
+        saved = record(directory, Path(phrase_file) if phrase_file else None, limit)
+    except Exception as exc:  # noqa: BLE001
+        print(f"  Could not record: {type(exc).__name__}: {exc}")
+        return 1
+    print(f"  Saved {saved} recording(s) to {directory}")
+    return 0
+
+
+def cmd_eval(target: str, policy: str, detector: str, compare: bool) -> int:
+    from .evaluate import DEFAULT_DIR, STT_POLICIES, evaluate, print_report
+
+    directory = Path(target) if target else DEFAULT_DIR
+    policies = STT_POLICIES if compare else (policy,)
+    reports = []
+    for name in policies:
+        try:
+            report = evaluate(directory, name, detector)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  {name}: could not run — {type(exc).__name__}: {exc}")
+            continue
+        if not report.clips:
+            print(f"  No recordings in {directory}. Make some with --record-eval.")
+            return 1
+        print_report(report, show_misses=not compare)
+        reports.append(report)
+
+    if compare and reports:
+        print("\n  policy        route-ok  wrong  stt-mean  stt-p95  fast-only")
+        for report in reports:
+            s = report.summary()
+            print(f"  {report.policy:<12}  {s['route_success_pct']:>6}%  "
+                  f"{s['wrong_skill_pct']:>4}%  {s['stt_ms_mean']:>6}ms  "
+                  f"{s['stt_ms_p95']:>5}ms  {s['fast_pass_only_pct']:>7}%")
+    return 0 if reports else 1
+
+
+def cmd_log_stats(files: list[str]) -> int:
+    from .evaluate import default_logs, log_stats, print_log_stats
+
+    paths_ = [Path(f) for f in files] if files else default_logs()
+    paths_ = [p for p in paths_ if p.exists()]
+    if not paths_:
+        print("  No engine log found yet.")
+        return 1
+    print_log_stats(log_stats(paths_), paths_)
     return 0
 
 
@@ -693,6 +803,14 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_forget_gmail()
     if args.list_contacts:
         return cmd_list_contacts()
+    if args.eval_phrases is not None:
+        return cmd_eval_phrases(args.eval_phrases)
+    if args.record_eval is not None:
+        return cmd_record_eval(args.record_eval, args.phrases, args.limit)
+    if args.eval_dir is not None:
+        return cmd_eval(args.eval_dir, args.stt_policy, args.turn_detector, args.compare)
+    if args.log_stats is not None:
+        return cmd_log_stats(args.log_stats)
     if args.text:
         return cmd_text(args.text, args.dry_run)
 

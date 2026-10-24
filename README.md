@@ -139,9 +139,10 @@ key only when something actually needs one.
 **The router decides, and it shows you what it decided.** Each turn in the HUD
 is badged `offline`, `local` or `AI`, and the footer keeps a running count for
 the session — so "how much of this is the AI?" is a number you can read rather
-than a claim you have to take. Of 77 skills, 72 are reachable with no key at
+than a claim you have to take. Of 87 skills, 83 are reachable with no key at
 all; the model is consulted only when the rules do not recognise a phrasing,
-and for the four genuinely conversational skills.
+and for the four skills that are the model's job — questions, translation,
+summarising the clipboard and looking at the screen.
 
 The first time an utterance needs the model and no key is set, Jarvis says so
 out loud and opens settings — rather than going quiet and leaving you to guess
@@ -353,6 +354,16 @@ largest single item in the budget and is a setting rather than a limit.
 made the router look expensive when it costs a fraction of a millisecond and
 the work was all in the skill.
 
+A model's answer is spoken while it is still being written (`brain.stream`,
+on by default): each sentence is released the moment it is certainly over —
+"4.5" is never cut at its point — and synthesised while the model writes the
+next. So `brain` is the wait for the first sentence, not the whole reply, and
+the turn line adds `ttft_ms` (first text) and `brain_full_ms` (the whole
+answer). If the model starts calling a tool, its own words stop there: the
+skill's result is what gets said, and the tool runs only once the stream is
+over. A model that refuses to stream is asked again the ordinary way, and not
+streamed again that session.
+
 Each turn also reports how it was endpointed — whether the utterance settled,
 how long the trailing-silence window was, and how often the speaker went quiet
 mid-sentence for longer than a quarter of a second:
@@ -484,15 +495,17 @@ and a switch.
 | | |
 |---|---|
 | Microphone, Speakers | hear you, answer out loud |
-| Internet | Claude, weather, news, the neural voices |
+| Internet | your AI model, weather, news, the neural voices |
 | Apps, Windows | open/close/switch apps, manage windows |
 | Device readings, Windows settings | battery and CPU, brightness and night light |
 | Running system commands | PowerShell in the background — Windows exposes brightness, wi-fi and the Store-app list no other way |
 | Your files, Screenshots | open and search your folders, capture the screen |
 | Clipboard, Typing for you | *off by default* |
 | Power controls | lock, sleep, sign out, restart, shut down |
-| Messaging | *off by default* — never sends, only prepares |
-| Camera | *off, and unused* — listed so a future camera feature arrives switched off |
+| Messaging | *off by default* — reads the message and the contact it found back to you, and sends only after you say yes |
+| Camera | *off by default* — takes a photo when you ask (after a yes), or opens the Camera app |
+| Memory | *off by default* — remembers what you ask it to, encrypted on this PC; only the facts a question touches go to your AI model; all of them can be seen and deleted in the HUD's Memory tab |
+| Looking at your screen | *off by default* — after you ask and say yes, one picture of one window goes to your AI model; a red chip shows while it does; nothing is saved |
 
 These are enforced by the engine, not drawn by the UI: each id maps to a
 `Capability` in `permissions.py`, and `registry.execute()` refuses a skill
@@ -726,11 +739,38 @@ no cellular radio and no access to the phone's call stack — that needs the
 mobile client, which is not built. The reply says this rather than failing
 silently, so it is heard once instead of discovered repeatedly.
 
+### Remembering things
+
+**"remember that my sister's name is Sana"** / **"yaad rakhna ki…"** stores a
+fact; **"what do you remember about Sana"** / **"tumhe kya yaad hai"** reads
+them back; **"forget that…"** reads back the one fact it found and deletes it
+after a yes; **"forget everything"** / **"sab bhool jao"** asks with the count
+first. Only on request — Jarvis never stores things on its own initiative.
+
+Facts are kept per signed-in account, encrypted with your Windows account's
+key (DPAPI); a PC that can't encrypt keeps them only until the engine stops,
+and says so. When you ask the model something, only the facts that share words
+with the question go with it — a question about the weather carries none. The
+audit log records that a fact was stored or read back, never the fact. The
+HUD's **Memory** tab lists every fact, with search, per-fact delete and
+"Forget everything".
+
+### Looking at your screen
+
+**"look at my screen"**, **"screen pe kya hai"**, **"what does this error
+mean"** — Jarvis names the window and where the picture is going (*"Send a
+picture of “Inbox – Outlook” to Anthropic (Claude)?"*), and only after a yes
+captures that one window — never the HUD, which is skipped — downscales it,
+and sends it with your question. The picture is encoded in memory and never
+written to disk or kept in the conversation; a red chip in the HUD shows for
+exactly as long as the request runs. The audit log keeps the question, not the
+window's title or the answer.
+
 ---
 
 ## What it can do
 
-72 skills across 12 categories. `--list-skills` prints them all with example
+87 skills across 17 categories. `--list-skills` prints them all with example
 phrasings.
 
 **Apps & windows** — open or close any installed or Store app by fuzzy name,
@@ -758,7 +798,15 @@ reminders and notes that survive a restart.
 **Knowledge** — free-form conversation, questions, Hindi↔English translation,
 summarise the clipboard, weather, news headlines.
 
-**Messaging** — WhatsApp and email drafts, prepared but never sent for you.
+**Messaging** — WhatsApp, SMS, Telegram, Signal, Slack and Google Chat
+messages and Gmail email, read back with the contact Jarvis found and sent only
+after you say yes.
+
+**Memory** — remember, recall and forget facts you ask it to keep, encrypted
+on this PC (off until you switch it on).
+
+**Screen** — answer a question about the window you're looking at, after you
+confirm (off until you switch it on).
 
 ### Adding a skill
 
@@ -853,6 +901,13 @@ pass, so a broken bundle can't reach an installer.
   Wi-Fi settings page and says so.
 - **Brightness needs a WMI-controllable panel** — the built-in laptop display
   qualifies; most external monitors don't.
+- **Looking at the screen needs a model that takes pictures.** Claude, GPT-4o
+  and Gemini do; text-only models (DeepSeek Chat, Groq's Llama 3.x) don't, and
+  Jarvis says to pick a vision-capable one in Settings.
+- **The engine log records what you said.** `engine.log` keeps each
+  transcript in plain text for diagnosis — including "remember that…" — on
+  this PC only. The memory store and the audit log do not; delete the log
+  folder to clear it.
 
 ---
 

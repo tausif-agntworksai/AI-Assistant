@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, get_args, get_origin
 
 from .. import net
+from ..cancel import Cancelled
 from ..permissions import (
     Capability,
     PermissionDenied,
@@ -89,6 +90,13 @@ class SkillContext:
     #: "Sana Ahmed", "app": "Google Chrome"}. A skill that needs to know who
     #: "her" was can ask instead of re-deriving it from the transcript.
     recent: dict[str, str] = field(default_factory=dict)
+    #: What this skill's `prepare` step resolved and the user then confirmed —
+    #: the exact window named in "Send a picture of “Inbox” …?", the exact
+    #: fact in "Forget “…”?". Handed over here rather than as an argument, so
+    #: it is not something the model can pass, and the skill acts on what was
+    #: confirmed rather than on a fresh lookup that may since have changed.
+    #: Emptied at the start of every `execute`.
+    prepared: dict[str, Any] = field(default_factory=dict)
 
 
 # --- specification ---------------------------------------------------------
@@ -115,6 +123,18 @@ class SkillSpec:
     #: skill's own name, which reads badly ("get_weather needs the internet").
     network_label: str = ""
     network_label_hi: str = ""
+    #: Runs before the confirmation prompt: resolves what the user meant so
+    #: the prompt can name it ("Send “hi” to Sana Ahmed on WhatsApp?"), or
+    #: returns a `SkillResult` to refuse without asking anything at all. It
+    #: must not act — it may only look things up. Keys it adds that start with
+    #: "_" feed the prompt only and never reach the skill or the audit log.
+    prepare: Callable[[dict[str, Any], SkillContext], dict[str, Any] | SkillResult] | None = None
+    #: The arguments are personal (a fact the user asked to be remembered).
+    #: The audit log — plain text, shown in the Activity tab — then records
+    #: that the skill ran and which arguments it had, never their values, the
+    #: words spoken or the reply. Otherwise the encrypted store would have a
+    #: readable copy of everything in it sitting next door.
+    private: bool = False
 
     def __post_init__(self) -> None:
         self.signature = inspect.signature(self.func)
@@ -133,7 +153,16 @@ class SkillSpec:
         return net.offline_message(label, self.network_label_hi or label)
 
     def confirm_prompts(self, args: dict[str, Any]) -> tuple[str, str]:
-        """Build the confirmation question, interpolating the arguments."""
+        """Build the confirmation question, interpolating the arguments.
+
+        A `prepare` step that knows the declared template would be untrue —
+        "Send it?" when what will actually happen is opening a search — sets
+        `_prompt_en`/`_prompt_hi` to say what will really happen instead.
+        """
+        if args.get("_prompt_en"):
+            en = str(args["_prompt_en"])
+            return en, str(args.get("_prompt_hi") or en)
+
         default_en = f"{self.description}. Confirm?"
         default_hi = f"{self.description}. Confirm karein?"
         try:
@@ -214,6 +243,30 @@ def _type_to_schema(annotation: Any) -> dict[str, Any]:
 # --- registry --------------------------------------------------------------
 
 
+def _public(args: dict[str, Any]) -> dict[str, Any]:
+    """The arguments a skill receives and the audit log records.
+
+    Drops the prompt-only keys a `prepare` step adds (they start with "_") and
+    the injected context, which is not an argument anyone passed.
+    """
+    return {k: v for k, v in args.items() if not k.startswith("_") and k != "ctx"}
+
+
+def _audit(spec: SkillSpec, ctx: SkillContext, args: dict[str, Any], *,
+           reply: str = "", **fields: Any) -> None:
+    """One audit line for `spec`, honouring `private`.
+
+    `reply` is what the skill said, recorded as the detail when nothing more
+    specific was given — unless the skill is private, when it may be the very
+    thing that must not be written down ("you told me your PIN is…").
+    """
+    detail = fields.pop("detail", "") or ("" if spec.private else reply)
+    if spec.private:
+        args = {key: "(private)" for key in args}
+    audit(spec.name, risk=spec.risk.value, args=args, detail=detail, source=ctx.source,
+          transcript="" if spec.private else ctx.transcript, account=ctx.account, **fields)
+
+
 class SkillRegistry:
     def __init__(self) -> None:
         self._skills: dict[str, SkillSpec] = {}
@@ -250,6 +303,9 @@ class SkillRegistry:
         """Run a skill. The one place permissions are enforced and actions logged."""
         args = dict(args or {})
         ctx = ctx or SkillContext()
+        # One turn can run several skills with the same context; what one
+        # skill's `prepare` resolved must never reach the next.
+        ctx.prepared = {}
         spec = self._skills.get(name)
 
         if spec is None:
@@ -271,51 +327,67 @@ class SkillRegistry:
         if spec.needs_network and not ctx.dry_run and not net.is_online():
             return self._refuse_offline(spec, args, ctx)
 
+        # Resolve before asking, so the question names what will actually
+        # happen — and so a request that cannot succeed is refused before the
+        # user has sat through a spoken confirmation for it.
+        if spec.prepare is not None:
+            try:
+                prepared = spec.prepare(dict(args), ctx)
+            except Exception as exc:  # noqa: BLE001 - a lookup must not kill the engine
+                log.exception("Preparing %s failed", spec.name)
+                prepared = fail("That didn't work.", "Ye kaam nahi ho paya.",
+                                detail=f"prepare: {type(exc).__name__}: {exc}")
+            if isinstance(prepared, SkillResult):
+                _audit(spec, ctx, _public(args), allowed=True, ok=prepared.ok,
+                       detail="before confirmation: " + (
+                           prepared.detail or ("" if spec.private else prepared.reply.en)))
+                return prepared
+            args = prepared
+
+        public = _public(args)
+
         if ctx.dry_run:
-            detail = f"{spec.name}({', '.join(f'{k}={v!r}' for k, v in args.items())})"
+            detail = f"{spec.name}({', '.join(f'{k}={v!r}' for k, v in public.items())})"
             log.info("DRY RUN: %s [risk=%s]", detail, spec.risk.value)
-            audit(spec.name, risk=spec.risk.value, args=args, allowed=True, ok=True,
-                  detail="dry-run: " + detail, source=ctx.source,
-                  transcript=ctx.transcript, account=ctx.account)
+            _audit(spec, ctx, public, allowed=True, ok=True,
+                   detail="dry-run: " + (spec.name if spec.private else detail))
             return ok(f"Dry run: would {detail}", detail=detail)
 
         prompt_en, prompt_hi = spec.confirm_prompts(args)
         if not gate.check(spec.name, spec.risk, prompt_en, prompt_hi, ctx.language):
-            audit(spec.name, risk=spec.risk.value, args=args, allowed=False, ok=False,
-                  detail="denied at confirmation", source=ctx.source,
-                  transcript=ctx.transcript, account=ctx.account)
+            _audit(spec, ctx, public, allowed=False, ok=False, detail="denied at confirmation")
             return fail("Cancelled.", "Theek hai, rehne dete hain.")
 
+        call_args = dict(public)
         if spec.wants_context:
-            args["ctx"] = ctx
+            call_args["ctx"] = ctx
 
         try:
-            result = spec.func(**args)
+            result = spec.func(**call_args)
+        except Cancelled:
+            # Not a failure of the skill: the turn was called off at one of its
+            # checkpoints. The orchestrator turns this into a quiet ending.
+            _audit(spec, ctx, public, allowed=True, ok=False, detail="cancelled")
+            raise
         except PermissionDenied as exc:
-            audit(spec.name, risk=spec.risk.value, args=args, allowed=False, ok=False,
-                  detail=str(exc), source=ctx.source, transcript=ctx.transcript,
-                  account=ctx.account)
+            _audit(spec, ctx, public, allowed=False, ok=False, detail=str(exc))
             return fail("I'm not allowed to do that.", "Mujhe iski ijazat nahi hai.")
         except TypeError as exc:
             log.error("Bad arguments for %s: %s", spec.name, exc)
-            audit(spec.name, risk=spec.risk.value, args=args, allowed=True, ok=False,
-                  detail=f"TypeError: {exc}", source=ctx.source,
-                  transcript=ctx.transcript, account=ctx.account)
+            _audit(spec, ctx, public, allowed=True, ok=False, detail=f"TypeError: {exc}")
             return fail("I didn't catch what to apply that to.",
                         "Samajh nahi aaya kis cheez pe karna hai.")
         except Exception as exc:  # noqa: BLE001 - one bad skill must not kill the engine
             log.exception("Skill %s failed", spec.name)
-            audit(spec.name, risk=spec.risk.value, args=args, allowed=True, ok=False,
-                  detail=f"{type(exc).__name__}: {exc}", source=ctx.source,
-                  transcript=ctx.transcript, account=ctx.account)
+            _audit(spec, ctx, public, allowed=True, ok=False,
+                   detail=f"{type(exc).__name__}: {exc}")
             return fail("That didn't work.", "Ye kaam nahi ho paya.")
 
         if not isinstance(result, SkillResult):
             result = ok(str(result))
 
-        audit(spec.name, risk=spec.risk.value, args={k: v for k, v in args.items() if k != "ctx"},
-              allowed=True, ok=result.ok, detail=result.detail or result.reply.en,
-              source=ctx.source, transcript=ctx.transcript, account=ctx.account)
+        _audit(spec, ctx, public, allowed=True, ok=result.ok, detail=result.detail,
+               reply=result.reply.en)
         return result
 
     @staticmethod
@@ -325,9 +397,8 @@ class SkillRegistry:
         """Explain which permission is missing, and where to turn it back on."""
         capability: Capability = spec.capability  # type: ignore[assignment]
         log.info("Blocked %s — %s consent not granted", spec.name, capability.value)
-        audit(spec.name, risk=spec.risk.value, args=args, allowed=False, ok=False,
-              detail=f"capability not granted: {capability.value}",
-              source=ctx.source, transcript=ctx.transcript, account=ctx.account)
+        _audit(spec, ctx, args, allowed=False, ok=False,
+               detail=f"capability not granted: {capability.value}")
         return fail(
             f"I don't have permission to use {capability.label}. "
             f"You can turn it on under Permissions.",
@@ -347,9 +418,8 @@ class SkillRegistry:
         problem, which is worth being able to see at a glance.
         """
         log.info("Blocked %s — no connectivity", spec.name)
-        audit(spec.name, risk=spec.risk.value, args=args, allowed=False, ok=False,
-              detail="offline: feature needs the internet",
-              source=ctx.source, transcript=ctx.transcript, account=ctx.account)
+        _audit(spec, ctx, args, allowed=False, ok=False,
+               detail="offline: feature needs the internet")
         message_en, message_hi = spec.offline_prompts()
         return fail(message_en, message_hi, detail="offline")
 
@@ -395,6 +465,8 @@ def skill(
     needs_network: bool = False,
     network_label: str = "",
     network_label_hi: str = "",
+    prepare: Callable[[dict[str, Any], SkillContext], dict[str, Any] | SkillResult] | None = None,
+    private: bool = False,
 ) -> Callable[[Callable[..., SkillResult]], Callable[..., SkillResult]]:
     """Register a function as a skill. See the module docstring."""
 
@@ -414,6 +486,8 @@ def skill(
                 needs_network=needs_network,
                 network_label=network_label,
                 network_label_hi=network_label_hi,
+                prepare=prepare,
+                private=private,
             )
         )
         return func

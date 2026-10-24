@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Iterable
 
 import numpy as np
 
@@ -21,6 +22,17 @@ class Speaker:
     def speak(self, text: str, language: str = "en") -> bool:
         """Synthesize and play. Returns False if interrupted."""
         raise NotImplementedError
+
+    def speak_stream(self, sentences: Iterable[str], language: str = "en") -> bool:
+        """Speak sentences as they arrive — a reply the model is still writing.
+
+        Here, each one in turn as it comes. A speaker that can synthesise the
+        next sentence while the current one plays (Edge) does better.
+        """
+        for sentence in sentences:
+            if not self.speak(sentence, language):
+                return False
+        return True
 
     def stop(self) -> None:
         pass

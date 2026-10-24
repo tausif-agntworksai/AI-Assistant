@@ -130,14 +130,29 @@ def _to_gemini_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _to_gemini_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """`assistant` becomes `model`, and content becomes a parts list."""
+    """`assistant` becomes `model`, and content becomes a parts list.
+
+    Content that is already a list of blocks (a picture and a question) maps
+    block by block. It used to be passed through `str()`, which would have
+    sent the picture as the text of a Python dict.
+    """
     out: list[dict[str, Any]] = []
     for message in messages:
         content = message.get("content")
-        text = content if isinstance(content, str) else str(content)
+        if isinstance(content, list):
+            parts: list[dict[str, Any]] = []
+            for block in content:
+                if block.get("type") == "image":
+                    source = block.get("source") or {}
+                    parts.append({"inline_data": {"mime_type": source.get("media_type"),
+                                                  "data": source.get("data")}})
+                elif block.get("type") == "text":
+                    parts.append({"text": str(block.get("text") or "")})
+        else:
+            parts = [{"text": content if isinstance(content, str) else str(content)}]
         out.append({
             "role": "model" if message.get("role") == "assistant" else "user",
-            "parts": [{"text": text}],
+            "parts": parts,
         })
     return out
 
@@ -168,6 +183,18 @@ def list_models(api_key: str) -> list[ModelInfo]:
     return found or list(KNOWN_MODELS)
 
 
+def _body(system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+          max_tokens: int) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": _to_gemini_messages(messages),
+        "generationConfig": {"maxOutputTokens": max_tokens},
+    }
+    if tools:
+        body["tools"] = _to_gemini_tools(tools)
+    return body
+
+
 def complete(
     system: str,
     messages: list[dict[str, Any]],
@@ -176,18 +203,13 @@ def complete(
     model: str,
     max_tokens: int = 2048,
     effort: str = "low",
+    **_: Any,
 ) -> Completion:
-    body: dict[str, Any] = {
-        "systemInstruction": {"parts": [{"text": system}]},
-        "contents": _to_gemini_messages(messages),
-        "generationConfig": {"maxOutputTokens": max_tokens},
-    }
-    if tools:
-        body["tools"] = _to_gemini_tools(tools)
-
+    """One turn. `**_` keeps a new keyword from the Brain from becoming a
+    TypeError that takes this provider offline (see openai_compatible)."""
     payload = _request(
         "POST", f"/models/{model or DEFAULT_MODEL}:generateContent",
-        api_key, body, REQUEST_TIMEOUT,
+        api_key, _body(system, messages, tools, max_tokens), REQUEST_TIMEOUT,
     )
 
     candidates = payload.get("candidates") or []
@@ -217,6 +239,31 @@ def complete(
     )
 
 
+def stream(
+    system: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    api_key: str,
+    model: str,
+    max_tokens: int = 2048,
+    effort: str = "low",
+    *,
+    on_event,
+    cancel=None,
+    **_: Any,
+) -> Completion:
+    """`complete`, streamed: `streamGenerateContent` with `alt=sse`."""
+    from .streaming import parse_gemini_sse, post_sse
+
+    return post_sse(
+        f"{BASE}/models/{model or DEFAULT_MODEL}:streamGenerateContent?alt=sse",
+        _headers(check_key_shape(api_key)),
+        _body(system, messages, tools, max_tokens),
+        label="Gemini", provider="gemini", cancel=cancel,
+        parse=lambda events: parse_gemini_sse(events, on_event, cancel),
+    )
+
+
 PROVIDER = Provider(
     id="gemini",
     label="Google Gemini",
@@ -226,4 +273,5 @@ PROVIDER = Provider(
     list_models=list_models,
     complete=complete,
     known_models=KNOWN_MODELS,
+    stream=stream,
 )

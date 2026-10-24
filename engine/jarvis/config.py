@@ -87,32 +87,12 @@ class WakeWordConfig(BaseModel):
 
 class VadConfig(BaseModel):
     backend: Literal["silero", "energy"] = "silero"
-    # Measured, not chosen. Streaming 20 synthesised "hey jarvis" clips through
-    # openWakeWord across four gain/noise conditions, the peak score per
-    # utterance was:
-    #
-    #   threshold   heard    missed   false fires
-    #      0.50     62/80      18        0/40      <- the old default
-    #      0.40     67/80      13        0/40
-    #      0.30     73/80       7        1/40      <- here
-    #      0.20     78/80       2        3/40
-    #
-    # 0.50 was missing 22% of them, which is exactly the "I have to say it two
-    # or three times" complaint. Every one of those misses came from the
-    # Indian-accented voices — the native en-US and en-GB clips never scored
-    # below 0.979 in any condition, so this is the pretrained model's bias, not
-    # a microphone problem.
-    #
-    # The only thing that scores above 0.30 without being the wake word is the
-    # bare word "jarvis" (0.30 at worst); every other utterance tested — "hey
-    # google", "hey there", and the assistant's own commands — stayed under
-    # 0.04. So the cost of coming down this far is that saying "jarvis" alone
-    # may wake it, which is hardly wrong.
-    #
-    # Asymmetry is the reason for erring low: a miss costs a whole repeated
-    # sentence, a false wake costs a 140 ms cue and a discarded second.
-    # `--tune-wake-word` measures this on your own voice and microphone.
-    threshold: float = 0.3
+    # Silero's speech probability above which a 32 ms frame counts as speech.
+    # 0.5 is the model's own recommended operating point, and it is what has
+    # actually been running: config.example.yaml (copied to config.yaml on
+    # first launch) always said 0.5, while this default had picked up the
+    # wake word's 0.3 — and that wake-word measurement says nothing about VAD.
+    threshold: float = 0.5
     silence_ms: int = 650
     # Used instead of `silence_ms` while barely any speech has happened yet,
     # which is what a false start or a mid-thought pause looks like. Cutting
@@ -125,6 +105,15 @@ class VadConfig(BaseModel):
     preroll_ms: int = 600
     # How long to wait for someone to start talking before giving up on a turn.
     no_speech_timeout_sec: float = 6.0
+    # Semantic end of turn (audio/turn.py, Smart Turn v3.2). When a pause
+    # reaches `turn_probe_ms`, the model judges from the speech itself whether
+    # the command is over; "complete" ends the turn there, anything else leaves
+    # the silence windows above in charge — so a turn can end sooner, never
+    # later. Off until `--eval` on your own Hindi/English recordings shows it
+    # does not cut commands short; its published Hindi scores are synthetic.
+    turn_detector: Literal["none", "smart_turn"] = "none"
+    turn_probe_ms: int = 200
+    turn_threshold: float = 0.5
 
 
 class SttConfig(BaseModel):
@@ -138,9 +127,21 @@ class SttConfig(BaseModel):
     # the 10% that would otherwise need repeating is the right one.
     accurate_model: str = "small"
     escalate: bool = True
+    # What decides whether the accurate tier runs.
+    #   route      — the fast transcript is kept when it hit a rule for a skill
+    #                with only closed parameters (or an app name the index is
+    #                certain of); otherwise as `confidence`. See stt/policy.py.
+    #   confidence — the fast transcript is kept only above `min_confidence`.
+    # On real speech the confidence signal sat around 0.3 for *both* models, so
+    # `confidence` alone sent nearly every utterance through the slow pass.
+    escalation: Literal["route", "confidence"] = "route"
     # Decoder confidence (exp of the mean per-token logprob) below which the
     # accurate tier is consulted. A clean short command sits around 0.75-0.9.
     min_confidence: float = 0.62
+    # Beam search for the accurate tier. 5 is a careful second opinion; 1 is
+    # greedy and roughly twice as fast. Pick with `--eval` on your own clips.
+    accurate_beam_size: int = 5
+    accurate_best_of: int = 5
     compute_type: str = "int8"
     language: str | None = None
     beam_size: int = 3
@@ -190,6 +191,12 @@ class BrainConfig(BaseModel):
     # no longer invert a direction (see _OPPOSITES in nlu/rules.py).
     rules_threshold: int = 70
     history_turns: int = 6
+    # Speak the model's reply while it is still being written, a sentence at
+    # a time, instead of waiting for all of it — the first words arrive when
+    # the first sentence does. A model that refuses to stream is asked again
+    # the ordinary way and not streamed for the rest of the session.
+    # `--log-stats` shows the `brain` stage before and after.
+    stream: bool = True
 
 
 class PermissionsConfig(BaseModel):

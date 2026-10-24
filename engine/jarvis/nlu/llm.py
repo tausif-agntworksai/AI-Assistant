@@ -8,8 +8,8 @@ it's written.
 Which model is a user setting, not a constant. Everything provider-specific
 lives in `jarvis.llm`; this module owns the prompt, the conversation history and
 the translation between a `Completion` and a `BrainResult`. That split is what
-lets someone paste a Groq key and have every one of the 72 skills work through
-it without a line changing here.
+lets someone paste a Groq key and have every skill work through it without a
+line changing here.
 """
 
 from __future__ import annotations
@@ -53,6 +53,14 @@ clarifying question rather than guessing.
 Some tools are gated: the user is asked to confirm before they run. That
 happens automatically — call the tool as normal, don't ask for permission
 yourself."""
+
+
+#: Added to the system prompt for a question about a picture of the screen.
+_VISION_NOTE = """
+
+This message comes with a picture of the user's screen, which they chose to
+share for this one question. Answer from what is visible in it. If the part
+they mean is too small or blurred to read, say so instead of guessing."""
 
 
 @dataclass
@@ -111,6 +119,8 @@ class Brain:
             cfg = settings.brain
         self.cfg = cfg
         self._history: list[dict[str, Any]] = []
+        #: (provider, model) pairs that refused to stream this session.
+        self._no_stream: set[tuple[str, str]] = set()
         # Seed the runtime selection from config.yaml. The desktop app
         # overwrites this the moment it pushes the user's own choice down.
         try:
@@ -172,44 +182,95 @@ class Brain:
             # referent. Volatile by nature, which is why it belongs here
             # rather than in the cached system prompt.
             parts.append(f"just now: {ctx['recent']}")
-        if not parts:
-            return ""
-        return "[context: " + ", ".join(parts) + "]\n"
+        note = "[context: " + ", ".join(parts) + "]\n" if parts else ""
+        if ctx.get("facts"):
+            # Only the facts this utterance touches (see `jarvis.memory`), on
+            # a line of their own: they are sentences, and commas inside them
+            # would run into the list above.
+            note += "[the user asked you to remember: " + " | ".join(ctx["facts"]) + "]\n"
+        return note
 
     # -- the main entry point ----------------------------------------------
+
+    def can_stream(self) -> bool:
+        """Will `interpret` stream if handed an `on_event`?"""
+        provider = llm.selection.provider
+        return (bool(getattr(self.cfg, "stream", False))
+                and getattr(provider, "stream", None) is not None
+                and (provider.id, llm.selection.active_model) not in self._no_stream)
 
     def interpret(
         self,
         text: str,
         language: str = "en",
         context: dict[str, Any] | None = None,
+        *,
+        on_event=None,
+        cancel=None,
     ) -> BrainResult:
-        """Route an utterance: pick tools, answer, or both."""
+        """Route an utterance: pick tools, answer, or both.
+
+        With `on_event` (and streaming switched on, and a provider that can),
+        the reply is streamed: `on_event` receives each piece of text as it is
+        written and a signal when a tool call begins. The result is the same
+        either way. `cancel` closes a stream mid-reply; a cancelled turn raises
+        `Cancelled` and is not written into the conversation.
+        """
         if not self.available:
             return BrainResult(error="no API key configured", needs_key=True)
 
+        from ..cancel import Cancelled
         from ..skills.registry import registry
 
         provider = llm.selection.provider
         user_turn = self._language_note(language) + self._context_note(context) + text
         messages = [*self._history, {"role": "user", "content": user_turn}]
+        streaming = on_event is not None and self.can_stream()
+        heard = [False]  # did the stream deliver anything before it failed?
+
+        def relay(event) -> None:
+            heard[0] = True
+            on_event(event)
 
         t0 = time.perf_counter()
         try:
-            completion = provider.complete(
-                system=self._system_prompt(),
-                messages=messages,
-                tools=registry.tool_schemas(),
-                api_key=llm.selection.api_key,
-                model=llm.selection.active_model,
-                max_tokens=self.cfg.max_tokens,
-                effort=self.cfg.effort,
-            )
+            if streaming:
+                completion = provider.stream(
+                    system=self._system_prompt(),
+                    messages=messages,
+                    tools=registry.tool_schemas(),
+                    api_key=llm.selection.api_key,
+                    model=llm.selection.active_model,
+                    max_tokens=self.cfg.max_tokens,
+                    effort=self.cfg.effort,
+                    on_event=relay,
+                    cancel=cancel,
+                )
+            else:
+                completion = provider.complete(
+                    system=self._system_prompt(),
+                    messages=messages,
+                    tools=registry.tool_schemas(),
+                    api_key=llm.selection.api_key,
+                    model=llm.selection.active_model,
+                    max_tokens=self.cfg.max_tokens,
+                    effort=self.cfg.effort,
+                )
+            if cancel is not None:
+                cancel.check()
+        except Cancelled:
+            raise
         except llm.LlmError as exc:
+            if streaming and not heard[0] and exc.kind == "other":
+                return self._without_streaming(provider.id, exc, text, language,
+                                               context, cancel)
             log.error("%s request failed: %s", provider.id, exc)
             return BrainResult(error=exc.friendly, error_kind=exc.kind,
                                latency=time.perf_counter() - t0)
         except Exception as exc:  # noqa: BLE001 - the assistant must stay up
+            if streaming and not heard[0]:
+                return self._without_streaming(provider.id, exc, text, language,
+                                               context, cancel)
             log.exception("%s request failed unexpectedly", provider.id)
             from .. import net
 
@@ -245,6 +306,71 @@ class Brain:
                  len(actions), f", speech: {speech[:60]!r}" if speech else "")
         return BrainResult(actions=actions, speech=speech, language=language,
                            latency=latency)
+
+    def _without_streaming(self, provider_id: str, failure: Exception, text: str,
+                           language: str, context: dict[str, Any] | None,
+                           cancel) -> BrainResult:
+        """Ask again the ordinary way, after a stream that failed before a word.
+
+        Some models refuse to stream — OpenAI's reasoning models do for an
+        organisation that hasn't been verified, and a bug in one adapter's
+        stream would look the same. Nothing has been said yet, so all the user
+        notices is the wait; and streaming stays off for this model for the
+        rest of the session instead of failing the same way every turn.
+        """
+        model = llm.selection.active_model
+        log.warning("%s could not stream %s (%s) — answering without streaming",
+                    provider_id, model, failure)
+        self._no_stream.add((provider_id, model))
+        return self.interpret(text, language, context, cancel=cancel)
+
+    def ask_about_image(self, question: str, image: bytes, media_type: str,
+                        language: str = "en") -> BrainResult:
+        """One question about one picture of the screen. No tools, no history.
+
+        Kept out of the conversation on purpose: what was on screen may be
+        private — an inbox, a bank page — and everything in the history is
+        sent again with every later turn. The picture itself is never stored.
+        """
+        if not self.available:
+            return BrainResult(error="no API key configured", needs_key=True)
+
+        from ..llm.base import image_block
+
+        provider = llm.selection.provider
+        content = [image_block(image, media_type),
+                   {"type": "text", "text": self._language_note(language) + question}]
+        t0 = time.perf_counter()
+        try:
+            completion = provider.complete(
+                system=self._system_prompt() + _VISION_NOTE,
+                messages=[{"role": "user", "content": content}],
+                tools=[],
+                api_key=llm.selection.api_key,
+                model=llm.selection.active_model,
+                max_tokens=self.cfg.max_tokens,
+                effort=self.cfg.effort,
+            )
+        except llm.LlmError as exc:
+            log.error("%s image request failed: %s", provider.id, exc)
+            return BrainResult(error=exc.friendly, error_kind=exc.kind,
+                               latency=time.perf_counter() - t0)
+        except Exception as exc:  # noqa: BLE001 - the assistant must stay up
+            log.exception("%s image request failed unexpectedly", provider.id)
+            from .. import net
+
+            return BrainResult(
+                error=f"{type(exc).__name__}: {exc}",
+                error_kind="network" if net.looks_like_connectivity(exc) else "other",
+                latency=time.perf_counter() - t0,
+            )
+
+        latency = time.perf_counter() - t0
+        log.info("Looked at the screen in %.2fs via %s", latency, provider.id)
+        if completion.refused:
+            return BrainResult(speech="I can't help with that one.", language=language,
+                               latency=latency, refused=True)
+        return BrainResult(speech=completion.text, language=language, latency=latency)
 
     def ask(self, question: str, language: str = "en") -> str:
         """Plain question answering, with no tools offered."""

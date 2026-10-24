@@ -245,6 +245,7 @@ def test_the_shipped_network_skills_are_exactly_the_ones_that_reach_out():
     assert flagged == {
         "answer_question", "translate_text", "summarize_clipboard",
         "get_weather", "get_news", "web_search", "youtube_search",
+        "look_at_screen",
     }
 
 
